@@ -40,7 +40,7 @@ const SENSITIVE_PATHS: RegExp[] = [
   /(^|\/)\.npmrc$/,
   /(^|\/)\.netrc$/,
   /(^|\/)credentials(\.|$)/,
-  /^\/etc\//,
+  /^\/(?:private\/)?etc\//,
 ];
 
 /** Names of the risky patterns a Bash command hits (empty = none). */
@@ -53,6 +53,9 @@ const str = (input: unknown, key: string): string | undefined => {
   return typeof v === 'string' ? v : undefined;
 };
 
+const pathField = (toolName: string) => toolName === 'NotebookEdit' ? 'notebook_path' : 'file_path';
+const completeEdit = (edit: unknown) => str(edit, 'old_string') !== undefined && str(edit, 'new_string') !== undefined;
+
 /** True if this tool call must never auto-allow (the hard floor). Conservative:
  *  a shape it can't read as safe counts as NOT dangerous here — the policy's
  *  `safe` mode separately refuses unknown/MCP tools, so "not dangerous" does
@@ -63,8 +66,45 @@ export function isDangerous(toolName: string, input: unknown): boolean {
     return riskHits(cmd).length > 0;
   }
   if (toolName === 'Write' || toolName === 'Edit' || toolName === 'NotebookEdit' || toolName === 'MultiEdit') {
-    const fp = str(input, 'file_path') ?? str(input, 'notebook_path') ?? '';
-    return SENSITIVE_PATHS.some((re) => re.test(fp));
+    const fp = str(input, pathField(toolName)) ?? '';
+    const path = fp.replaceAll('\\', '/').toLowerCase();
+    const segments = path.split('/');
+    if (segments.includes('..')) return true;
+    const canonical = (path.startsWith('/') ? '/' : '') + segments.filter(part => part && part !== '.').join('/');
+    return SENSITIVE_PATHS.some((re) => re.test(canonical));
   }
   return false;
+}
+
+/** 只有可识别且参数完整的内置操作才能走 safe。补丁、MCP 及未知工具交给用户。 */
+export function hasKnownSafeInput(toolName: string, input: unknown): boolean {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  const present = (key: string) => {
+    const value = str(input, key)?.trim();
+    return !!value && value !== '(unknown)' && !value.includes('\0');
+  };
+  switch (toolName) {
+    case 'Bash':
+      return present('command');
+    case 'Glob':
+    case 'Grep':
+      return present('pattern') && (!('path' in input) || present('path'));
+    case 'Read':
+    case 'Write':
+    case 'Edit':
+    case 'MultiEdit':
+    case 'NotebookEdit': {
+      const field = pathField(toolName);
+      const path = str(input, field);
+      if (!path || !present(field) || !/^(?:\/|[A-Za-z]:[\\/])/.test(path)) return false;
+      if (toolName === 'MultiEdit') {
+        return 'edits' in input && Array.isArray(input.edits) && input.edits.length > 0 && input.edits.every(completeEdit);
+      }
+      if (toolName === 'Write') return str(input, 'content') !== undefined;
+      if (toolName === 'Edit') return completeEdit(input);
+      return true;
+    }
+    default:
+      return false;
+  }
 }

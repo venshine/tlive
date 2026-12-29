@@ -7,7 +7,7 @@
 // 只广播 attention 不代答(留给原生终端)。掉线自动重连(1s..30s 退避),纯编排
 // 层不直接碰 ws/net —— 一切通过注入的 connect。
 import { COMPANION_CLIENT_NAME, type CodexRpc, type CodexRpcEvents } from './rpc.js';
-import { summarizeToolCall } from '../permission/approval-renderer.js';
+import { maskSecrets, summarizeToolCall } from '../permission/approval-renderer.js';
 import type { PermissionRouter } from '../daemon/permission-router.js';
 import { TURN_FINISHED_SENTINEL, type MonitorEvent } from '../hook/normalizer.js';
 
@@ -46,10 +46,8 @@ export interface CompanionDeps {
   approvalPolicy?: () => ApprovalPolicy;
   /** `notify` posture: a native prompt is waiting at the terminal. Same
    *  surfaces the Claude Code path uses for this — the machine and the
-   *  dashboard, never IM, because a phone cannot answer a terminal dialog.
-   *  `restored`: not a new prompt — an earlier one is on top again because the
-   *  one shown was settled. Repaint the card, do not ring. */
-  onNativePrompt?: (p: { key: string; cwd: string; detail: string; restored?: true }) => void;
+   *  dashboard, never IM, because a phone cannot answer a terminal dialog. */
+  onNativePrompt?: (p: { key: string; cwd: string; detail: string; restored?: boolean }) => void;
   /** …and it is over, so the dashboard's read-only card cannot strand. */
   onNativePromptResolved?: (p: { key: string }) => void;
   log?: (msg: string) => void;
@@ -109,6 +107,7 @@ const IDLE_RELEASE_MS = 30 * 60_000;
 export function startCompanion(deps: CompanionDeps): Companion {
   let stopped = false;
   let rpc: CodexRpc | undefined;
+  let activeEvents: CodexRpcEvents | undefined;
   let reconnectDelay = RECONNECT_MIN_MS;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -121,14 +120,11 @@ export function startCompanion(deps: CompanionDeps): Companion {
    *  `turn/completed` alone can never say why. Retryable errors are excluded at
    *  the recording site — see the `error` handler. */
   const lastErrors = new Map<string, string>();
-  /** Approval requests still open on the CURRENT connection, by the app-server's
-   *  request id. One thread can have several at once, and every event that ends
-   *  one names it (`requestId`, or the `itemId` it was asked for) — so it is
-   *  retired by that id, never by "whatever this thread has open".
-   *  `nativeDetail` present = we hold nothing and merely pointed at the terminal
-   *  (`notify` posture); absent = the router holds a card for it. */
-  interface OpenApproval { threadId: string; itemId?: string; nativeDetail?: string }
-  const openApprovals = new Map<string | number, OpenApproval>();
+  /** Threads with an outstanding NATIVE prompt we merely pointed at. Only the
+   *  `notify` posture puts anything here; it exists so the dashboard card is
+   *  retired by the same events that would have released a held card. */
+  type NativePrompt = { requestId: string | number; itemId?: string; detail: string };
+  const nativePrompts = new Map<string, NativePrompt[]>();
   // Threads we've already (attempted to) resume on the current connection.
   // Cleared on disconnect — a reconnect doesn't preserve app-server subscriptions.
   let resumed = new Set<string>();
@@ -299,38 +295,31 @@ export function startCompanion(deps: CompanionDeps): Companion {
     startPolling();
   }
 
-  /** The terminal prompts of one thread, oldest first. The dashboard has one slot
-   *  per session, so the LAST of these is the one on show. */
-  const nativeDetails = (threadId: string): string[] =>
-    [...openApprovals.values()].flatMap((a) => (a.threadId === threadId && a.nativeDetail !== undefined ? [a.nativeDetail] : []));
-
-  function noteNativePrompt(id: string | number, threadId: string, itemId: string | undefined, detail: string): void {
-    openApprovals.set(id, { threadId, itemId, nativeDetail: detail });
+  function noteNativePrompt(threadId: string, requestId: string | number, itemId: string | undefined, text: string): void {
+    const prompts = nativePrompts.get(threadId) ?? [];
+    if (prompts.some(p => p.requestId === requestId)) return;
+    const detail = maskSecrets(text);
+    prompts.push({ requestId, itemId, detail });
+    nativePrompts.set(threadId, prompts);
     deps.onNativePrompt?.({ key: threadKey(threadId), cwd: cwdOf(threadId), detail });
   }
 
-  /** One request is over, whoever settled it. */
-  function retireApproval(id: string | number): void {
-    const a = openApprovals.get(id);
-    if (!a) return;
-    const key = threadKey(a.threadId);
-    if (a.nativeDetail === undefined) {
-      // The entry itself goes when requestPermission settles.
-      deps.permissionRouter.cancel({ key, nativeId: id });
-      return;
+  function retireNativePrompt(threadId: string, matches?: (prompt: NativePrompt) => boolean): void {
+    const prompts = nativePrompts.get(threadId);
+    if (!prompts) return;
+    if (matches) {
+      const remaining = prompts.filter(p => !matches(p));
+      const latest = remaining.at(-1);
+      if (latest) {
+        nativePrompts.set(threadId, remaining);
+        // 仅当前提示消失时恢复上一条，桌面不重复提醒。
+        if (latest !== prompts.at(-1)) deps.onNativePrompt?.({
+          key: threadKey(threadId), cwd: cwdOf(threadId), detail: latest.detail, restored: true,
+        });
+        return;
+      }
     }
-    const shown = [...openApprovals].filter(([, o]) => o.threadId === a.threadId && o.nativeDetail !== undefined).at(-1)?.[0];
-    openApprovals.delete(id);
-    const left = nativeDetails(a.threadId).at(-1);
-    if (left === undefined) deps.onNativePromptResolved?.({ key });
-    else if (shown === id) deps.onNativePrompt?.({ key, cwd: cwdOf(a.threadId), detail: left, restored: true });
-  }
-
-  /** Every terminal prompt of a thread is over at once. */
-  function retireNativePrompts(threadId: string): void {
-    if (!nativeDetails(threadId).length) return;
-    for (const [id, a] of openApprovals) if (a.threadId === threadId && a.nativeDetail !== undefined) openApprovals.delete(id);
-    deps.onNativePromptResolved?.({ key: threadKey(threadId) });
+    if (nativePrompts.delete(threadId)) deps.onNativePromptResolved?.({ key: threadKey(threadId) });
   }
 
   function handleNotify(method: string, params: unknown): void {
@@ -385,23 +374,23 @@ export function startCompanion(deps: CompanionDeps): Companion {
       const threadId = (p.threadId as string | undefined) ?? '';
       if (!threadId || p.willRetry === true) return;
       const msg = ((p.error ?? {}) as { message?: unknown }).message;
-      if (typeof msg === 'string' && msg.trim()) lastErrors.set(threadId, msg.trim().slice(0, ERROR_TEXT_MAX));
+      if (typeof msg === 'string' && msg.trim()) lastErrors.set(threadId, maskSecrets(msg.trim()).slice(0, ERROR_TEXT_MAX));
       return;
     }
     if (method === 'item/completed') {
       const threadId = (p.threadId as string | undefined) ?? '';
       const item = (p.item ?? {}) as Record<string, unknown>;
-      // The item an approval was for has run (or been refused), so that approval
-      // is over. Several can belong to one item (zsh-exec-bridge subcommands).
-      if (threadId && (item.type === 'commandExecution' || item.type === 'fileChange') && typeof item.id === 'string') {
-        for (const [id, a] of openApprovals) if (a.threadId === threadId && a.itemId === item.id) retireApproval(id);
+      if (threadId && (item.type === 'commandExecution' || item.type === 'fileChange') && typeof item.id === 'string' && item.id) {
+        const toolName = item.type === 'commandExecution' ? 'Bash' : 'apply_patch';
+        deps.permissionRouter.cancel({ key: threadKey(threadId), toolName, nativeItemId: item.id });
+        retireNativePrompt(threadId, prompt => prompt.itemId === item.id);
       }
       if (threadId && item.type === 'agentMessage') {
         // An empty agentMessage must not clobber the previous real one — the
         // continue card's excerpt comes from here, and '' renders as a bare
         // "Reply to continue" with the actual last words lost.
         const text = (item.text as string | undefined) ?? '';
-        if (text.trim()) lastMessages.set(threadId, text);
+        if (text.trim()) lastMessages.set(threadId, maskSecrets(text));
       }
       return;
     }
@@ -409,7 +398,7 @@ export function startCompanion(deps: CompanionDeps): Companion {
       const threadId = (p.threadId as string | undefined) ?? '';
       if (threadId) {
         deps.permissionRouter.cancel({ key: threadKey(threadId) });
-        retireNativePrompts(threadId);
+        retireNativePrompt(threadId);
         const key = threadKey(threadId);
         const lastMessage = lastMessages.get(threadId);
         const { outcome, errorMessage } = resolveOutcome(p.turn, lastErrors.get(threadId));
@@ -443,7 +432,12 @@ export function startCompanion(deps: CompanionDeps): Companion {
       // The terminal answering used to be INFERRED from item/completed; this
       // is the event that says so, and it also fires when the app-server
       // cancels a thread's requests on shutdown.
-      retireApproval(p.requestId as string | number);
+      const threadId = (p.threadId as string | undefined) ?? '';
+      const requestId = p.requestId;
+      if (threadId && (typeof requestId === 'number' || typeof requestId === 'string')) {
+        deps.permissionRouter.cancel({ key: threadKey(threadId), nativeId: requestId });
+        retireNativePrompt(threadId, prompt => prompt.requestId === requestId);
+      }
       return;
     }
     if (method === 'thread/closed' || method === 'thread/archived') {
@@ -465,7 +459,7 @@ export function startCompanion(deps: CompanionDeps): Companion {
         const key = threadKey(threadId);
         const cwd = cwdOf(threadId);
         deps.permissionRouter.cancel({ key });
-        retireNativePrompts(threadId);
+        retireNativePrompt(threadId);
         lastMessages.delete(threadId);
         lastErrors.delete(threadId);
         lastHeard.delete(threadId);
@@ -494,11 +488,9 @@ export function startCompanion(deps: CompanionDeps): Companion {
       // what "as if tlive were not installed" means here.
       if (policy === 'ignore') return;
       if (policy === 'notify') {
-        noteNativePrompt(id, threadId, itemId, describeCommand(command, reason));
+        noteNativePrompt(threadId, id, itemId, describeCommand(command, reason));
         return;
       }
-      const open: OpenApproval = { threadId, itemId };
-      openApprovals.set(id, open);
       let abandon: (() => void) | undefined;
       void deps.permissionRouter
         .requestPermission({
@@ -511,10 +503,10 @@ export function startCompanion(deps: CompanionDeps): Companion {
           // registry's label = basename(cwd).
           cwd: cwdOf(threadId),
           toolName: 'Bash',
+          nativeId: id, nativeItemId: itemId,
           input: { command, cwd, reason },
           timeoutSec: deps.windowSec(),
           sessionId: threadId,
-          nativeId: id,
           onAbandoned: (cb) => { abandon = cb; abandonOnDisconnect.add(cb); },
         })
         .then((r) => {
@@ -527,11 +519,7 @@ export function startCompanion(deps: CompanionDeps): Companion {
           log(`approval request failed: ${msg}`);
           // Never respond — approval stays pending, native prompt still governs.
         })
-        .finally(() => {
-          if (abandon) abandonOnDisconnect.delete(abandon);
-          // A replay reuses the id: only ever drop our own entry.
-          if (openApprovals.get(id) === open) openApprovals.delete(id);
-        });
+        .finally(() => { if (abandon) abandonOnDisconnect.delete(abandon); });
       return;
     }
     // The second approval kind, and the one tlive answered for the first time
@@ -573,21 +561,19 @@ export function startCompanion(deps: CompanionDeps): Companion {
       const policy = deps.approvalPolicy?.() ?? 'hold';
       if (policy === 'ignore') return;
       if (policy === 'notify') {
-        noteNativePrompt(id, threadId, itemId, summarizeToolCall('apply_patch', { command: patch }));
+        noteNativePrompt(threadId, id, itemId, summarizeToolCall('apply_patch', { command: patch }));
         return;
       }
-      const open: OpenApproval = { threadId, itemId };
-      openApprovals.set(id, open);
       let abandon: (() => void) | undefined;
       void deps.permissionRouter
         .requestPermission({
           key: threadKey(threadId),
           cwd: cwdOf(threadId),
           toolName: 'apply_patch',
+          nativeId: id, nativeItemId: itemId,
           input: { command: patch, ...(reason ? { reason } : {}) },
           timeoutSec: deps.windowSec(),
           sessionId: threadId,
-          nativeId: id,
           onAbandoned: (cb) => { abandon = cb; abandonOnDisconnect.add(cb); },
         })
         .then((r) => {
@@ -598,11 +584,7 @@ export function startCompanion(deps: CompanionDeps): Companion {
         .catch((err: unknown) => {
           log(`file-change approval failed: ${err instanceof Error ? err.message : String(err)}`);
         })
-        .finally(() => {
-          if (abandon) abandonOnDisconnect.delete(abandon);
-          // A replay reuses the id: only ever drop our own entry.
-          if (openApprovals.get(id) === open) openApprovals.delete(id);
-        });
+        .finally(() => { if (abandon) abandonOnDisconnect.delete(abandon); });
       return;
     }
     // `item/tool/requestUserInput`, in full: it is a server REQUEST, declared in
@@ -630,9 +612,12 @@ export function startCompanion(deps: CompanionDeps): Companion {
   async function connectLoop(): Promise<void> {
     if (stopped) return;
     const events: CodexRpcEvents = {
-      onNotify: handleNotify,
-      onServerRequest: handleServerRequest,
+      // 重连后请求编号可能复用，旧连接迟到的事件不能触及新连接。
+      onNotify: (...args) => { if (activeEvents === events) handleNotify(...args); },
+      onServerRequest: (...args) => { if (activeEvents === events) handleServerRequest(...args); },
       onClose: () => {
+        if (activeEvents !== events) return;
+        activeEvents = undefined;
         rpc = undefined;
         stopPolling();
         resumed = new Set();
@@ -644,21 +629,22 @@ export function startCompanion(deps: CompanionDeps): Companion {
         // lost its requester.
         for (const cb of abandonOnDisconnect) cb();
         abandonOnDisconnect = new Set();
-        // Same for the ones we only pointed at. If the terminal still has one,
-        // resubscribing replays it and it is noted afresh.
-        for (const threadId of new Set([...openApprovals.values()].map((a) => a.threadId))) retireNativePrompts(threadId);
-        openApprovals.clear();
+        for (const threadId of nativePrompts.keys()) retireNativePrompt(threadId);
         if (!stopped) scheduleReconnect();
       },
     };
+    activeEvents = events;
     try {
-      rpc = await deps.connect(events);
+      const connected = await deps.connect(events);
+      if (activeEvents !== events) { connected.close(); return; }
+      rpc = connected;
       reconnectDelay = RECONNECT_MIN_MS;
       await onConnected();
     } catch (err) {
+      if (activeEvents !== events) return;
       const msg = err instanceof Error ? err.message : String(err);
       log(`companion: connect failed: ${msg}`);
-      scheduleReconnect();
+      events.onClose();
     }
   }
 
@@ -670,7 +656,7 @@ export function startCompanion(deps: CompanionDeps): Companion {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       stopPolling();
       rpc?.close();
-      rpc = undefined;
+      activeEvents?.onClose();
     },
     async resume(threadId: string, input: string): Promise<void> {
       if (!rpc) throw new Error('companion: not connected');
@@ -722,7 +708,7 @@ export function resolveOutcome(
   const t = (turn ?? {}) as { status?: unknown; error?: { message?: unknown } | null };
   const status = typeof t.status === 'string' ? t.status : undefined;
   const own = t.error?.message;
-  const message = (typeof own === 'string' && own.trim() ? own.trim().slice(0, ERROR_TEXT_MAX) : undefined) ?? recordedError;
+  const message = (typeof own === 'string' && own.trim() ? maskSecrets(own.trim()).slice(0, ERROR_TEXT_MAX) : undefined) ?? recordedError;
   if (status === 'failed') return { outcome: 'failed', ...(message ? { errorMessage: message } : {}) };
   if (status === 'interrupted') {
     return message ? { outcome: 'failed', errorMessage: message } : { outcome: 'interrupted' };
