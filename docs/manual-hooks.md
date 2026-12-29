@@ -168,6 +168,26 @@ each side. For example, deny a command in Orca and verify the Feishu card
 loses its buttons. Then answer another from Feishu and verify Orca closes
 the prompt.
 
+For tracked Codex turns, tlive sends a Feishu warning when Orca records
+a matching `providerExited` error. A prompt, permission request or main
+agent tool activity can start tracking. Follow-up messages that Orca
+associates with the same turn keep its identity. A short turn that has
+already stopped needs a new turn marker in history to distinguish it from
+an old failure. A manual stop alone stays silent.
+
+Interrupt and SessionEnd release approvals immediately. The daemon checks
+history for a few more seconds because the error can arrive later. It can
+read up to three older pages to cover gaps between checks. After a read
+failure or a missing Codex thread ID, it retries in read-only mode.
+It waits for a matching thread ID before sending an alert. Muting keeps
+tracking active. On unmute, tlive uses the error timestamp or a verified
+history position to avoid replaying earlier failures.
+
+After a normal shutdown, a restart within two minutes can resume read-only
+checks for up to 32 identified turns. The local `orca-exits.json` handoff
+stores identifiers, project labels, timestamps and tracking state. It
+contains no message bodies or approval decisions.
+
 For Codex commands that offer **Allow** and **Stop** in Orca, Feishu offers
 **Allow once**, **Stop turn**, and **Answer in Orca**. Stopping interrupts
 the entire turn. The dashboard shows these requests as read-only. Handing

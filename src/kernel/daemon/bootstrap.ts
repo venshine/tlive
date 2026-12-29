@@ -11,6 +11,7 @@ import { parseAskBatch, renderAskBody, askActionId, askButtons, extractAskAnswer
 import { AskFlow } from './ask-flow.js';
 import type { AskContext } from './permission-router.js';
 import { orcaApprovals } from '../orca/approvals.js';
+import { orcaExits } from '../orca/exits.js';
 import { createEditQueue, editSettledCard } from './edit-queue.js';
 import { createDesktopNotifier } from './desktop-notify.js';
 import { LocalPrompts } from './local-prompts.js';
@@ -976,9 +977,22 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     } catch { /* 配置不可读时只保留本地审批。 */ }
     return 'off';
   };
-  const orca = cfg.orca?.profile && cfg.adapters.feishu?.chatId && !senderGuard.invalidField && cfg.allowedSenders.some(s => s.channel === 'feishu')
+  const exits = cfg.orca?.profile && cfg.adapters.feishu?.chatId && !senderGuard.invalidField && cfg.allowedSenders.some(s => s.channel === 'feishu')
+    ? orcaExits(opts.home, cfg.orca.profile, cfg.adapters.feishu.chatId,
+      () => ['full', 'all'].includes(orcaMode()), key => sessions.get(key)?.muted ? 'session' : muted ? 'global' : undefined,
+      (key, label) => {
+        cancelTurnAnnouncement(key);
+        const prefix = sessionLabel(key) ? '' : label + ' · ';
+        logJson('orca.provider-exit', { key });
+        for (const target of configuredChats()) {
+          if (target.channel === 'feishu') sendNotice(target, { cwd: key,
+            text: prefix + '⚠️ Codex stopped unexpectedly. Open Orca to check the turn and continue.' });
+        }
+      }, reason => logJson('orca.exit-check', { reason }))
+    : undefined;
+  const orca = exits && cfg.orca?.profile
     ? orcaApprovals(cfg.orca.profile, permissionRouter, orcaMode, approvalWindow(cfg.approvals).timeoutSec,
-      reason => logJson('orca.approval', { reason }))
+      reason => logJson('orca.approval', { reason }), exits)
     : undefined;
   const watchOrca = (key: string, cwd: string, sessionId: string, vendor?: HookVendor, id?: string) => {
     if (!cfg.orca?.profile || id === undefined || (vendor !== 'codex' && vendor !== 'antigravity')) return false;
@@ -1375,6 +1389,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         continueBroker.answer(action.requestId, action.text);
         return;
       case 'mute': {
+        if (!action.muted && sessions.get(action.id)?.muted) exits?.unmute(action.id);
         const v = sessions.setMuted(action.id, action.muted);
         if (v) events.broadcast({ type: 'session-upsert', session: v });
         return;
@@ -1419,7 +1434,10 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
 
   const runtimeSet = (key: RuntimeKey, enabled: boolean): void => {
     switch (key) {
-      case 'mute': muted = enabled; return; // /mute on ⇒ muted (quiet)
+      case 'mute':
+        if (muted && !enabled) exits?.unmute();
+        muted = enabled;
+        return;
       case 'trust':
         policyState.trustUntilRevoked = enabled;
         if (!enabled) permissionRouter.clearGrants();
@@ -1484,6 +1502,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           return;
         case 'hook.cancel': {
           const key = resolveKey(req.sessionId, req.cwd, req.wrappedId, req.vendor);
+          if (req.vendor === 'codex') exits?.finish(key);
           cancelTurnAnnouncement(key);
           // 中断立即撤销操作权。已有的 Codex 命令卡只等原审批回执，不凭中断推断选项。
           const settleOrcaCommands = req.vendor === 'codex' && !!orca?.interrupt(key);
@@ -1499,6 +1518,9 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         case 'hook.permission.request': {
           const key = resolveKey(req.sessionId, req.cwd, req.wrappedId, req.vendor);
           ensureVendorLabel(key, req.cwd, req.vendor);
+          if (req.vendor === 'codex' && req.orcaSessionId && !req.agentId) {
+            exits?.begin(key, req.orcaSessionId, req.sessionId, sessionLabel(key), 'permission');
+          }
           if (watchOrca(key, req.cwd, req.sessionId, req.vendor, req.orcaSessionId)) {
             reply({ kind: 'hook.permission.result', decision: 'defer' });
             return;
@@ -1544,6 +1566,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           return;
         case 'hook.continue.request': {
           const key = resolveKey(req.sessionId, req.cwd, req.wrappedId, req.vendor);
+          if (req.vendor === 'codex') exits?.complete(key);
           // Codex 的异步提问跨越 Stop，原生卡由宿主状态统一收尾。
           const keepOrca = req.vendor === 'codex' && !!req.fireAndForget &&
             watchOrca(key, req.cwd, req.sessionId, req.vendor, req.orcaSessionId);
@@ -1832,6 +1855,10 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           const key = resolveKey(req.event.sessionId, req.event.cwd, req.wrappedId, req.vendor);
           const ev = req.event;
           if (ev.event !== 'session-end') ensureVendorLabel(key, ev.cwd, req.vendor);
+          if (ev.event === 'activity' && !ev.agentId && req.vendor === 'codex' && req.orcaSessionId) {
+            exits?.begin(key, req.orcaSessionId, ev.sessionId, sessionLabel(key), 'activity');
+            orca?.activity(key, req.orcaSessionId);
+          }
           // Local terminal answered a permission dialog → release the parallel
           // remote card (CC dual-channel: PostToolUse = approved locally,
           // PermissionDenied = denied locally, a new prompt = dialog long gone).
@@ -1864,6 +1891,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
             // 主会话新输入 → 主会话上一轮的对话框已没了,撤它的卡。matchAgent:null
             // 精确到主会话:一个 backgrounded 子 agent 的审批与父会话的输入框无关
             // (它仍真在等,且无本地答路 —— 清掉 = 保证被 deny),不得被父 prompt 清场。
+            if (req.vendor === 'codex') exits?.begin(key, req.orcaSessionId ?? '', ev.sessionId, sessionLabel(key), 'prompt');
             const native = watchOrca(key, ev.cwd, ev.sessionId, req.vendor, req.orcaSessionId);
             if (!native) orca?.stop(key);
             permissionRouter.cancel({ key, sessionId: ev.sessionId, matchAgent: null, skipSync: native });
@@ -1872,6 +1900,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
             cancelTurnAnnouncement(key);
             clearLocalPrompt(key, ev.sessionId, ev.cwd);
           } else if (ev.event === 'session-end') {
+            if (req.vendor === 'codex') exits?.finish(key);
             // Session gone → its dialog is gone; retire the tracker so no
             // read-only pending outlives it (the registry entry itself is
             // removed by applyMonitorEvent below anyway).
@@ -1944,6 +1973,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     await a.start();
     a.onInbound((env) => { void inbound.handle(env); });
   }
+  exits?.recover();
 
   let stopped = false;
   async function shutdown(): Promise<void> {
@@ -1970,6 +2000,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       // resolves — otherwise ipc.close() destroys the connection out from under
       // an in-flight request and it rejects (IpcConnectionClosedError). Flush a
       // tick so the replies write out before we start closing.
+      exits?.close();
       orca?.close();
       permissionRouter.settleAllPending();
       continueBroker.settleAllPending();

@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { PermissionRouter, OrcaSubmit, OrcaHandback, OrcaAction } from '../daemon/permission-router.js';
 import { maskSecrets } from '../permission/approval-renderer.js';
 import { type HistoryRow, localOrca, receiptState, replyText } from './runtime.js';
+import type { orcaExits } from './exits.js';
 
 type Session = { key: string; cwd: string; sessionId: string; vendor: 'codex' | 'antigravity' };
 type Option = { id: string; label: string; intent?: string; description?: string; preview?: string };
@@ -210,8 +211,9 @@ function localOutcome(body?: Prompt): string | undefined {
 }
 
 export function orcaApprovals(profile: string, router: PermissionRouter, mode: () => string, timeoutSec: number,
-                              warn: (reason: string) => void) {
-  const watchers = new Map<string, { id: string; stop: () => void; resume: () => void; interrupt: () => boolean; endTurn: () => string | undefined }>();
+                              warn: (reason: string) => void, exits: ReturnType<typeof orcaExits>) {
+  const watchers = new Map<string, { id: string; stop: () => void; resume: () => void; wake: () => void;
+    interrupt: () => boolean; endTurn: () => string | undefined }>();
 
   // 空闲停轮询后仍需识别同一宿主会话的旧项。仅保留 ID，换会话或显式关闭时释放。
   const seen = new Map<string, CallLedger & { identity: string; prompts: Set<string> }>();
@@ -228,6 +230,7 @@ export function orcaApprovals(profile: string, router: PermissionRouter, mode: (
     // 同一个 Orca 窗口更换底层会话时撤销旧映射。
     for (const [k, w] of watchers) if (k === key || w.id === id) w.stop();
     let ended = false;
+    let idle = 0, generation = 0;
     let turnEnd: 'stop' | 'interrupt' | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     type Tracked = ShownItem & { finishAnswers?: (answers?: Record<string, string>) => void };
@@ -257,17 +260,19 @@ export function orcaApprovals(profile: string, router: PermissionRouter, mode: (
       }
       router.cancel({ key, nativeItemId: itemId, outcomeLabel });
     }
-    const stop = () => {
+    const stop = (retryExit = false) => {
       if (ended) return;
       ended = true;
       clearTimeout(timer);
       watchers.delete(key);
+      if (session.vendor === 'codex') exits.detach(key, id, retryExit);
       for (const itemId of shown.keys()) retire(itemId, undefined, 'Sync ended · Check Orca');
       if (asyncAsk) retire(asyncAsk.itemId, undefined, 'Sync ended · Check Orca');
     };
+    function wake() { idle = 0; generation++; }
     watchers.set(key, {
-      id, stop,
-      resume() { turnEnd = undefined; },
+      id, stop, wake,
+      resume() { turnEnd = undefined; wake(); },
       interrupt() {
         // 只给已展示的 Codex 命令保留有限次回读。普通审批和异步题随中断关闭。
         if (![...shown.values()].some(item => item.handback?.stopOptionId)) return false;
@@ -294,7 +299,6 @@ export function orcaApprovals(profile: string, router: PermissionRouter, mode: (
       const host = await localOrca(profile);
       let epoch: string | undefined, fence: number | undefined, providerId: string | undefined;
       let ledger = seen.get(key);
-      let idle = 0;
       const codex = session.vendor === 'codex';
       type Page = Awaited<ReturnType<typeof host.history>>;
       const readTail = () => host.history(id, codex ? 24 : 1);
@@ -419,8 +423,13 @@ export function orcaApprovals(profile: string, router: PermissionRouter, mode: (
       }
       async function poll() {
         if (!enabled()) return stop();
+        const started = generation;
+        const observeExit = codex ? exits.capture(key, id) : undefined;
         const page = await readTail();
         if (ended) return;
+        const exitCheck = observeExit?.(host, page);
+        // 身份未就绪时立即撤权。仅允许退出观察在核实身份后继续。
+        if (codex && !page.providerId) return stop(true);
         epoch ??= page.epoch;
         fence ??= page.fence;
         // Codex 用线程 ID，ACP 的会话 ID 与 hook 的 conversationId 不保证同名。
@@ -506,19 +515,27 @@ export function orcaApprovals(profile: string, router: PermissionRouter, mode: (
           if (!enabled()) return stop();
           await syncQuestion(history, ledger);
         }
-        idle = (turnEnd || page.working === false) && !live.size && (!asyncAsk || answered) ? idle + 1 : 0;
+        if (started === generation) {
+          idle = (turnEnd || page.working === false) && !live.size && (!asyncAsk || answered) ? idle + 1 : 0;
+        }
+        // 空闲结束前等本次只读翻页。显式撤权和新输入不必等它。
+        if (idle >= 4 && exitCheck) await exitCheck;
         if (idle >= 4 || ended) return stop();
         timer = setTimeout(() => void poll().catch(failed), live.size ? 500 : 1000).unref();
       }
       await poll();
     }
     function failed() {
-      if (!ended) { warn('host-unavailable'); stop(); }
+      if (!ended) { warn('host-unavailable'); stop(true); }
     }
     void observe().catch(failed);
   }
   return {
     watch,
+    activity(key: string, id: string) {
+      const w = watchers.get(key);
+      if (w?.id === id) w.wake();
+    },
     interrupt(key: string) { return watchers.get(key)?.interrupt(); },
     endTurn(key: string) { return watchers.get(key)?.endTurn(); },
     stop(key: string) { watchers.get(key)?.stop(); seen.delete(key); },

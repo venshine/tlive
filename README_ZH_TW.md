@@ -250,6 +250,8 @@ tlive 刻意**不做**「手機從零 vibe coding」——官方遠端做得更�
   全程活著（平行通道），所以「兜底」只是遠端卡安靜下來而已。
 - **Orca 原生聊天**可開啟[飛書雙端核准](docs/manual-hooks.md#orca-native-approvals)。Codex 和 Antigravity
   的核准以首個有效答覆為準。Codex 非同步選擇題透過引用訊息作答，請只在一端提交，避免重複回覆。
+  如果 Orca 記錄到正在追蹤的 Codex 回合異常結束，tlive 會透過飛書提醒你。手動停止不會觸發提醒。
+  背景服務正常重新啟動後可恢復追蹤，不會重新開啟核准流程。
 - **Codex 伴隨程式** 的遠端卡片和原生提示可同時作答。Codex 和 Antigravity 的
   hook 預設同步等待遠端核准。選擇卡片上的「Answer at the terminal instead」可交還本機。
   Antigravity 的核准資訊不完整時，標有「Review locally」的卡片僅能拒絕或交還本機。

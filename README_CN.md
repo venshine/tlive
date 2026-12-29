@@ -249,6 +249,8 @@ tlive 刻意**不做**"手机从零 vibe coding"——官方远程做得更好�
   本地终端照常提示,就像 tlive 不存在。
 - **Orca 原生聊天**可开启[飞书双端审批](docs/manual-hooks.md#orca-native-approvals)。Codex 和 Antigravity
   的审批以首个有效答复为准。Codex 异步选项题通过引用消息作答，请只在一端提交，避免重复回复。
+  如果 Orca 记录到正在跟踪的 Codex 轮次异常退出，tlive 会通过飞书提醒你。手动停止不会触发提醒。
+  守护进程正常重启后可恢复跟踪，不会重新开启审批。
 - **Codex companion** 的远程卡和原生提示可同时作答。Codex 和 Antigravity 的
   hook 默认同步等待远程审批。选择卡片上的「Answer at the terminal instead」可交还本地。
   切换模式只影响新请求，已有卡片需单独处理。

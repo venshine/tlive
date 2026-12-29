@@ -5,7 +5,8 @@ import { dirname, isAbsolute, join } from 'node:path';
 
 export type HistoryRow = {
   itemId: string; revision: number; sequence: number; shortened?: boolean; recovered?: boolean; agentId?: string;
-  body: { kind: string; role?: string; blocks?: {
+  observedAt?: number; turnScope?: { kind: string; turnItemId?: string };
+  body: { kind: string; role?: string; state?: string; tone?: string; failure?: { kind?: string }; blocks?: {
     type: string; text?: string; name?: string; callId?: string; input?: { questions?: { title: string; options?: string[] }[] };
   }[] };
 };

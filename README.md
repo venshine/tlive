@@ -306,6 +306,9 @@ layer for sessions you already run.
   time anyway (parallel channels), so "fallback" just means the remote card
   goes quiet.
 - **Orca structured chats** can [mirror Codex and Antigravity prompts in Feishu](docs/manual-hooks.md#orca-native-approvals).
+  Feishu also alerts you if Orca reports an unexpected provider exit for a
+  tracked Codex turn. Tracking can resume after a daemon restart without
+  reopening approvals. Stopping a turn yourself stays silent.
   The first valid approval wins. Codex async choices send a quoted chat
   message, so answer on one side to avoid simultaneous replies.
 - **Codex companion** approvals race the native prompt. **Codex and Antigravity

@@ -409,9 +409,10 @@ async function nativeHost() {
   const endpoint = join(home, 'orca.sock');
   const writes: any[] = [];
   const fixture = {
-    rows: [] as any[], refuse: false, stopBeforeReply: false, refusalReason: 'stale', reads: 0, fence: 4, provider: 'cx', switchOnReceipt: false,
+    rows: [] as any[], refuse: false, stopBeforeReply: false, refusalReason: 'stale', reads: 0, fence: 4, provider: 'cx' as string | undefined, switchOnReceipt: false,
     working: true, waiting: false, queued: [] as object[], dispatch: 'accepted',
-    onPage: undefined as (() => void) | undefined, olderReads: 0, tails: 0, versioned: true,
+    onPage: undefined as (() => void) | undefined, onTail: undefined as (() => void) | undefined,
+    olderReads: 0, tails: 0, versioned: true, holdBoundary: undefined as Promise<void> | undefined,
     submissions: [] as any[],
     work(count: number) {
       for (let i = 0; i < count; i++) {
@@ -453,7 +454,10 @@ async function nativeHost() {
           const change = fixture.onPage;
           fixture.onPage = undefined;
           change?.();
-        } else fixture.tails++;
+        } else {
+          fixture.tails++;
+          fixture.onTail?.();
+        }
         const end = p.direction === 'before' ? p.cursor.sequence - 1 : fixture.rows.length;
         const start = Math.max(0, end - p.limit);
         const items = fixture.rows.slice(start, end).map((row, i) => ({ ...row, sequence: start + i + 1 }));
@@ -501,7 +505,10 @@ async function nativeHost() {
         result = fixture.refuse ? { ok: false, refusal: { reason: fixture.refusalReason } } :
           { ok: true, value: { itemId: p.itemId, revision: 3, resolution: { state: 'resolved', selectedOptionId: p.optionId, answers: p.answers } } };
       }
-      socket.end(JSON.stringify({ id: req.id, ok: true, result, _meta: { runtimeId } }) + '\n');
+      const response = JSON.stringify({ id: req.id, ok: true, result, _meta: { runtimeId } }) + '\n';
+      if (req.method === 'agentSession.history' && p.limit === 1 && fixture.holdBoundary) {
+        void fixture.holdBoundary.then(() => socket.end(response));
+      } else socket.end(response);
     });
   });
   await new Promise<void>((resolve,reject) => server.on('error', reject).listen(endpoint,resolve));
@@ -514,6 +521,567 @@ async function nativeHost() {
 }
 
 describe.skipIf(process.platform === 'win32')('Orca native prompts', () => {
+  const turn = (itemId = 'turn-1') => ({ itemId, revision: 1, body: { kind: 'turn', state: 'running' } });
+  const mute = (enabled: boolean) => request({ kind: 'daemon.set', key: 'mute', enabled },
+    { socketPath: join(home, 'daemon.sock') });
+  const exit = (turnItemId = 'turn-1') => ({
+    itemId: 'orca:provider-exit-' + turnItemId, revision: 1, recovered: true,
+    turnScope: { kind: 'turn', turnItemId },
+    body: { kind: 'status', tone: 'error', failure: { kind: 'providerExited', detail: { text: 'PRIVATE_SAMPLE' } } },
+  });
+
+  describe('Codex exit lifecycle', () => {
+    const user = (turnItemId: string) => ({ itemId: 'input', revision: 1, body: { kind: 'message', role: 'user' },
+      turnScope: { kind: 'turn', turnItemId } });
+    const fail = (fixture: Awaited<ReturnType<typeof nativeHost>>['fixture'], row: ReturnType<typeof turn>) => {
+      row.body.state = 'interrupted';
+      fixture.working = false;
+      fixture.rows.push({ ...exit(row.itemId), observedAt: Date.now() });
+    };
+
+    it.each(['scoped user', 'steering', 'late prompt'])('keeps the same turn across %s', async scenario => {
+      const { id, fixture, sent, close } = await nativeHost();
+      try {
+        const row = { ...turn(), observedAt: Date.now() - 5000 };
+        fixture.rows.push(row);
+        if (scenario === 'scoped user') fixture.rows.push(user(row.itemId));
+        await hook('codex', scenario === 'late prompt' ? 'post-tool-use' : 'user-prompt-submit', cx, id);
+        await until(() => expect(fixture.tails).toBe(1));
+        if (scenario === 'steering') fixture.rows.push(user(row.itemId));
+        fixture.onTail = () => {
+          fixture.onTail = undefined;
+          fail(fixture, row);
+        };
+        if (scenario !== 'scoped user') await hook('codex', 'user-prompt-submit', cx, id);
+        await until(() => expect(sent).toHaveLength(1));
+      } finally { close(); }
+    });
+
+    it.each(['same', 'different'])('checks a short new turn with a %s user scope', async scenario => {
+      const { id, fixture, sent, close } = await nativeHost();
+      try {
+        const row = turn(), next = turn('next');
+        fixture.rows.push(row);
+        await hook('codex', 'user-prompt-submit', cx, id);
+        await until(() => expect(fixture.tails).toBe(1));
+        row.body.state = 'completed';
+        await hook('codex', 'user-prompt-submit', cx, id);
+        fixture.rows.push(next, user(scenario === 'same' ? next.itemId : 'other'));
+        fail(fixture, next);
+        await until(() => expect(fixture.tails).toBeGreaterThan(2));
+        expect(sent).toHaveLength(scenario === 'same' ? 1 : 0);
+      } finally { close(); }
+    });
+
+    it.each(['new prompt', 'activity', 'older page'])('handles the fourth idle sample with %s', async scenario => {
+      const { id, fixture, sent, close } = await nativeHost();
+      try {
+        const row = turn();
+        if (scenario === 'older page') fixture.rows.push(row);
+        fixture.working = false;
+        await hook('codex', 'user-prompt-submit', cx, id);
+        await until(() => expect(fixture.tails).toBe(3));
+        if (scenario !== 'older page') {
+          await hook('codex', scenario === 'new prompt' ? 'user-prompt-submit' : 'post-tool-use', cx, id);
+          await until(() => expect(fixture.tails).toBe(4));
+          fixture.working = true;
+          fixture.rows.push(row);
+          await until(() => expect(fixture.tails).toBeGreaterThan(4));
+        }
+        fail(fixture, row);
+        if (scenario === 'older page') fixture.work(24);
+        await until(() => expect(sent).toHaveLength(1));
+        expect(fixture.olderReads).toBe(scenario === 'older page' ? 1 : 0);
+      } finally { close(); }
+    }, 15000);
+
+    it.each(['initial', 'later'])('rechecks a missing provider on the %s sample', async scenario => {
+      const { id, fixture, sent, close } = await nativeHost();
+      try {
+        const row = turn();
+        if (scenario === 'initial') fixture.provider = undefined;
+        else fixture.rows.push(row);
+        await hook('codex', 'user-prompt-submit', cx, id);
+        await until(() => expect(fixture.tails).toBe(1));
+        if (scenario === 'later') {
+          fixture.provider = undefined;
+          await until(() => expect(fixture.tails).toBeGreaterThan(1));
+        } else fixture.rows.push(row);
+        fixture.provider = 'cx';
+        await until(() => expect(fixture.tails).toBeGreaterThan(scenario === 'initial' ? 1 : 2));
+        fail(fixture, row);
+        await until(() => expect(sent).toHaveLength(1));
+      } finally { close(); }
+    });
+
+    it('uses an empty history watermark while waiting for the provider identity', async () => {
+      const { id, fixture, sent, close } = await nativeHost();
+      try {
+        fixture.provider = undefined;
+        await hook('codex', 'user-prompt-submit', cx, id);
+        await until(() => expect(fixture.tails).toBe(1));
+        const row = turn();
+        fixture.provider = 'cx';
+        fixture.rows.push(row);
+        fail(fixture, row);
+        await until(() => expect(sent).toHaveLength(1));
+      } finally { close(); }
+    });
+
+    it.each(['bound', 'empty', 'session mute', 'empty muted', 'readonly lag', 'empty muted lag', 'late error'])(
+      'tracks a new turn from activity: %s', async scenario => {
+      const { id, fixture, sent, close } = await nativeHost();
+      try {
+        const first = turn(), next = turn('next');
+        const empty = scenario.startsWith('empty');
+        const readOnly = scenario === 'readonly lag';
+        if (!empty) fixture.rows.push(first);
+        await hook('codex', readOnly ? 'post-tool-use' : 'user-prompt-submit', cx, id);
+        await until(() => expect(fixture.tails).toBe(1));
+        if (scenario.includes('mute')) {
+          d.sessions.setMuted('hook:codex:id:cx', true);
+          await hook('codex', 'session-end', cx, id);
+          expect(d.sessions.list()).toEqual([]);
+        } else if (!readOnly) await hook('codex', 'interrupt', cx, id);
+        first.body.state = 'interrupted';
+        if (empty) fixture.rows.push(first);
+        fixture.working = false;
+        await hook('codex', 'post-tool-use', cx, id);
+        if (scenario === 'late error') fail(fixture, first);
+        if (scenario.endsWith('lag') || scenario === 'late error') await until(() => expect(fixture.tails).toBeGreaterThan(1));
+        fixture.rows.push(next);
+        fixture.show('local-only');
+        if (!scenario.endsWith('lag') && scenario !== 'empty muted' && scenario !== 'late error') {
+          fixture.working = true;
+          await until(() => expect(fixture.tails).toBeGreaterThan(1));
+          if (empty) await new Promise(r => setTimeout(r, 3500));
+        }
+        fail(fixture, next);
+        await until(() => expect(sent.map(m => m.kind)).toEqual(scenario === 'late error' ? ['text', 'text'] : ['text']));
+        expect(d.permissionRouter.pendingCount()).toBe(0);
+      } finally { close(); }
+    });
+
+    it('remembers a reported exit across restart while waiting for another turn', async () => {
+      const { id, fixture, sent, adapter, close } = await nativeHost();
+      try {
+        const first = turn(), next = turn('b');
+        fixture.rows.push(first);
+        await hook('codex', 'user-prompt-submit', cx, id);
+        await until(() => expect(fixture.tails).toBe(1));
+        await hook('codex', 'interrupt', cx, id);
+        await hook('codex', 'post-tool-use', cx, id);
+        fail(fixture, first);
+        await until(() => expect(sent).toHaveLength(1));
+        await d.shutdown();
+        const before = fixture.tails;
+        d = await bootstrapDaemon({ home, imAdapters: [adapter] });
+        await until(() => expect(fixture.tails).toBeGreaterThan(before));
+        await new Promise(r => setTimeout(r, 100));
+        expect(sent).toHaveLength(1);
+        fixture.rows.push(next);
+        fail(fixture, next);
+        await until(() => expect(sent).toHaveLength(2));
+        expect(d.permissionRouter.pendingCount()).toBe(0);
+      } finally { close(); }
+    });
+
+    it('resets idle on activity during the last unmute wait', async () => {
+      const { id, fixture, sent, close } = await nativeHost();
+      let release!: () => void;
+      fixture.holdBoundary = new Promise<void>(resolve => { release = resolve; });
+      try {
+        const first = turn(), next = turn('b');
+        fixture.rows.push(first);
+        fixture.working = false;
+        await hook('codex', 'post-tool-use', cx, id);
+        await until(() => expect(fixture.tails).toBe(3));
+        await mute(true);
+        await mute(false);
+        await until(() => expect(fixture.tails).toBe(5));
+        await hook('codex', 'post-tool-use', cx, id);
+        first.body.state = 'interrupted';
+        fixture.rows.push(next);
+        fail(fixture, next);
+        release();
+        await until(() => expect(sent).toHaveLength(1));
+      } finally { release(); close(); }
+    });
+
+    it('keeps checking a new interrupted turn seen on the last idle read', async () => {
+      const { id, fixture, sent, close } = await nativeHost();
+      try {
+        const first = turn(), next = turn('b');
+        fixture.rows.push(first);
+        fixture.working = false;
+        await hook('codex', 'post-tool-use', cx, id);
+        await until(() => expect(fixture.tails).toBe(3));
+        await hook('codex', 'post-tool-use', cx, id);
+        first.body.state = next.body.state = 'interrupted';
+        fixture.rows.push(next);
+        await until(() => expect(fixture.tails).toBe(4));
+        await new Promise(r => setTimeout(r, 100));
+        fail(fixture, next);
+        await until(() => expect(sent).toHaveLength(1));
+      } finally { close(); }
+    });
+
+    it.each([true, false])('shares an in-flight unmute read with interrupt checks (version: %s)', async versioned => {
+      const { id, fixture, sent, close } = await nativeHost();
+      let release!: () => void;
+      fixture.holdBoundary = new Promise<void>(resolve => { release = resolve; });
+      try {
+        fixture.versioned = versioned;
+        fixture.rows.push(turn());
+        await hook('codex', 'user-prompt-submit', cx, id);
+        await until(() => expect(fixture.tails).toBe(1));
+        await mute(true);
+        await mute(false);
+        await until(() => expect(fixture.tails).toBe(2));
+        await hook('codex', 'interrupt', cx, id);
+        fixture.rows[0].body.state = 'interrupted';
+        fixture.working = false;
+        fixture.rows.push(exit());
+        await until(() => expect(fixture.tails).toBeGreaterThan(2));
+        release();
+        await until(() => expect(sent).toHaveLength(1));
+      } finally { release(); close(); }
+    });
+
+    it.each([true, false])('uses the last observed sequence on unmute (version: %s)', async versioned => {
+      const { id, fixture, sent, close } = await nativeHost();
+      try {
+        fixture.versioned = versioned;
+        fixture.rows.push(turn());
+        await hook('codex', 'user-prompt-submit', cx, id);
+        await until(() => expect(fixture.tails).toBe(1));
+        await mute(true);
+        await mute(false);
+        await until(() => expect(fixture.tails).toBe(2));
+        fixture.working = false;
+        fixture.rows[0].body.state = 'interrupted';
+        fixture.rows.push(exit());
+        await until(() => expect(sent).toHaveLength(1));
+      } finally { close(); }
+    });
+
+    it.each(['interrupt', 'restart', 'prior exit', 'undated exit'])('respects mute boundaries across %s', async scenario => {
+      const { id, fixture, sent, adapter, close } = await nativeHost();
+      try {
+        const row = turn();
+        fixture.rows.push(row);
+        await hook('codex', 'user-prompt-submit', cx, id);
+        await until(() => expect(fixture.tails).toBe(1));
+        await mute(true);
+        if (scenario === 'interrupt') {
+          await hook('codex', 'interrupt', cx, id);
+          await hook('codex', 'session-end', cx, id);
+        } else {
+          await d.shutdown();
+          if (scenario.endsWith('exit')) {
+            fail(fixture, row);
+            if (scenario === 'undated exit') delete fixture.rows.at(-1).observedAt;
+            await new Promise(r => setTimeout(r, 20));
+          }
+          d = await bootstrapDaemon({ home, imAdapters: [adapter] });
+        }
+        await mute(false);
+        if (scenario.endsWith('exit')) {
+          await until(() => expect(fixture.tails).toBeGreaterThan(1));
+          await new Promise(r => setTimeout(r, 1400));
+          expect(sent).toEqual([]);
+        } else {
+          await new Promise(r => setTimeout(r, 40));
+          fail(fixture, row);
+          await until(() => expect(sent).toHaveLength(1));
+        }
+      } finally { close(); }
+    });
+
+    it('keeps one read-only poller after repeated approval failures', async () => {
+      const { id, fixture, sent, close } = await nativeHost();
+      try {
+        const row = turn();
+        fixture.rows.push(row);
+        await hook('codex', 'post-tool-use', cx, id);
+        await until(() => expect(fixture.tails).toBe(1));
+        for (let i = 0; i < 3; i++) {
+          const before = fixture.tails;
+          fixture.onTail = () => {
+            fixture.fence = 0;
+            fixture.onTail = () => { fixture.fence = 4; fixture.onTail = undefined; };
+          };
+          await hook('codex', 'permission-request', cx, id);
+          await until(() => expect(fixture.tails).toBeGreaterThanOrEqual(before + 2));
+        }
+        const before = fixture.tails;
+        await new Promise(r => setTimeout(r, 2200));
+        expect(fixture.tails - before).toBeLessThanOrEqual(3);
+        fail(fixture, row);
+        await until(() => expect(sent).toHaveLength(1));
+      } finally { close(); }
+    });
+  });
+
+  it.each(['session-start', 'child', 'restart', 'empty', 'user', 'transient', 'page', 'unmuted'])(
+    'recovers a Codex exit after %s', async scenario => {
+      const { fixture, adapter, sent, id, close } = await nativeHost();
+      const row = turn();
+      try {
+        const lateTurn = scenario === 'empty' || scenario === 'user';
+        if (scenario === 'user') fixture.reply('start');
+        if (!lateTurn) fixture.rows.push(row);
+        if (scenario === 'unmuted') await mute(true);
+        if (scenario === 'session-start' || scenario === 'child') {
+          if (scenario === 'child') await hook('codex', 'post-tool-use', { ...cx, agent_id: 'child' }, id);
+          else await hook('codex', 'session-start', cx, id);
+          await hook('codex', 'post-tool-use', cx, id);
+        } else await hook('codex', 'user-prompt-submit', cx, id);
+        await until(() => expect(fixture.tails).toBeGreaterThan(0));
+        if (scenario === 'restart') {
+          await d.shutdown();
+          d = await bootstrapDaemon({ home, imAdapters: [adapter] });
+          await hook('codex', 'post-tool-use', cx, id);
+          fixture.show('local-only');
+          await new Promise(r => setTimeout(r, 3800));
+          await hook('codex', 'post-tool-use', cx, id);
+        }
+        if (scenario === 'unmuted') await mute(false);
+        if (scenario === 'transient') {
+          fixture.fence = 0;
+          await until(() => expect(fixture.tails).toBeGreaterThan(1));
+          fixture.fence = 4;
+          fixture.show('local-only');
+        } else if (scenario !== 'page') {
+          await hook('codex', 'interrupt', cx, id);
+          await hook('codex', 'session-end', cx, id);
+        }
+        row.body.state = 'interrupted';
+        if (lateTurn) fixture.rows.push(row);
+        fixture.working = false;
+        fixture.rows.push(exit());
+        if (scenario === 'page') fixture.work(24);
+        await until(() => expect(sent).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringMatching(/Codex.*stopped/) })]));
+        expect(d.permissionRouter.pendingCount()).toBe(0);
+      } finally { close(); }
+    }, 15000);
+
+  it('recovers a Codex exit after intermittent idle samples', async () => {
+    const { fixture, sent, id, close } = await nativeHost();
+    try {
+      fixture.rows.push(turn());
+      await hook('codex', 'post-tool-use', cx, id);
+      for (let i = 1; i <= 8; i++) {
+        await until(() => expect(fixture.tails).toBeGreaterThanOrEqual(i));
+        fixture.working = i % 2 === 0;
+      }
+      fixture.rows.push(exit());
+      await until(() => expect(sent).toHaveLength(1));
+    } finally { close(); }
+  }, 16000);
+
+  it.each(['new', 'old'])('checks a %s interrupted turn already present on the first history read', async age => {
+    const { fixture, sent, id, close } = await nativeHost();
+    try {
+      fixture.onTail = () => {
+        fixture.onTail = undefined;
+        fixture.working = false;
+        const observedAt = Date.now() - (age === 'old' ? 60_000 : 0);
+        fixture.rows.push({ ...turn(), observedAt, body: { kind: 'turn', state: 'interrupted' } },
+          { ...exit(), observedAt });
+      };
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(1));
+      expect(sent).toHaveLength(age === 'new' ? 1 : 0);
+    } finally { close(); }
+  });
+
+  it('rearms exit tracking on activity after bounded retries', async () => {
+    const { fixture, sent, id, close } = await nativeHost();
+    try {
+      fixture.fence = 0;
+      await hook('codex', 'post-tool-use', cx, id);
+      await until(() => expect(fixture.tails).toBe(4));
+      await new Promise(r => setTimeout(r, 1100));
+      expect(fixture.tails).toBe(4);
+      fixture.fence = 4;
+      fixture.rows.push(turn());
+      await hook('codex', 'post-tool-use', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(4));
+      fixture.rows.push(exit());
+      await until(() => expect(sent).toHaveLength(1));
+    } finally { close(); }
+  });
+
+  it.each([true, false])('does not replay a muted exit first sampled after unmute (timestamp: %s)', async dated => {
+    const { fixture, sent, id, close } = await nativeHost();
+    try {
+      fixture.rows.push(turn());
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(0));
+      await mute(true);
+      fixture.rows.push({ ...exit(), observedAt: dated ? Date.now() : undefined });
+      await new Promise(r => setTimeout(r, 20));
+      await mute(false);
+      await until(() => expect(fixture.tails).toBeGreaterThan(2));
+      expect(sent).toEqual([]);
+    } finally { close(); }
+  });
+
+  it.each(['switch', 'limit', 'muted'])('guards an exit history gap on %s', async scenario => {
+    const { fixture, sent, id, close } = await nativeHost();
+    try {
+      fixture.rows.push(turn());
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(0));
+      if (scenario === 'switch') fixture.onPage = () => { fixture.provider = 'other'; };
+      if (scenario === 'muted') await mute(true);
+      fixture.working = false;
+      fixture.rows.push(exit());
+      fixture.work(scenario === 'limit' ? 168 : 24);
+      await until(() => expect(fixture.olderReads).toBeGreaterThan(0));
+      if (scenario === 'muted') await mute(false);
+      await until(() => expect(fixture.tails).toBeGreaterThan(2));
+      expect(fixture.olderReads).toBe(scenario === 'limit' ? 3 : 1);
+      expect(sent).toEqual([]);
+    } finally { close(); }
+  });
+
+  it.each(['late', 'early', 'no hooks', 'end only'])('reports a Codex provider exit once: %s', async order => {
+    const { fixture, sent, id, close } = await nativeHost();
+    try {
+      fixture.rows.push(turn());
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(0));
+      if (order === 'early') {
+        fixture.rows.push(exit());
+        await until(() => expect(sent).toHaveLength(1));
+      }
+      if (order !== 'no hooks') {
+        if (order !== 'end only') await hook('codex', 'interrupt', cx, id);
+        await hook('codex', 'session-end', cx, id);
+        expect(d.sessions.get('hook:codex:id:cx')).toBeUndefined();
+      }
+      if (order === 'late') await new Promise(r => setTimeout(r, 1000));
+      fixture.rows.push(exit());
+      fixture.working = false;
+      await until(() => expect(sent[0]).toMatchObject({ kind: 'text', text: expect.stringMatching(/project.*Codex.*stopped/i) }));
+      await new Promise(r => setTimeout(r, 1150));
+      expect(sent).toHaveLength(1);
+      expect(JSON.stringify(sent)).not.toContain('PRIVATE_SAMPLE');
+      if (order !== 'no hooks') expect(d.sessions.get('hook:codex:id:cx')).toBeUndefined();
+    } finally { close(); }
+  });
+
+  it('recovers a pending Codex provider exit after daemon restart without restoring approvals', async () => {
+    const { fixture, adapter, sent, id, close } = await nativeHost();
+    try {
+      fixture.rows.push(turn());
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(0));
+      await hook('codex', 'interrupt', cx, id);
+      await hook('codex', 'session-end', cx, id);
+      await d.shutdown();
+      fixture.rows.push(exit());
+      fixture.working = false;
+      d = await bootstrapDaemon({ home, imAdapters: [adapter] });
+      await until(() => expect(sent).toHaveLength(1));
+      expect(d.sessions.list()).toEqual([]);
+      await d.shutdown();
+      d = await bootstrapDaemon({ home, imAdapters: [adapter] });
+      await new Promise(r => setTimeout(r, 1300));
+      expect(sent).toHaveLength(1);
+    } finally { close(); }
+  });
+
+  it('ignores manual stops, stale errors, subagents and mismatched identities', async () => {
+    const { fixture, sent, id, close } = await nativeHost();
+    try {
+      fixture.rows.push(exit('old'), turn());
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(0));
+      await hook('codex', 'interrupt', cx, id);
+      await hook('codex', 'session-end', cx, id);
+      fixture.rows.push(exit('another'), { ...exit(), agentId: 'child' },
+        { ...exit(), body: { kind: 'status', tone: 'error', text: 'providerExited' } });
+      await until(() => expect(fixture.tails).toBeGreaterThan(1));
+      fixture.provider = 'different';
+      fixture.rows.push(exit());
+      await new Promise(r => setTimeout(r, 1700));
+      expect(sent).toEqual([]);
+    } finally { close(); }
+  });
+
+  it('tracks a running Codex turn from the first activity after startup without reopening prompts', async () => {
+    const { fixture, sent, id, close } = await nativeHost();
+    try {
+      fixture.rows.push({ itemId: 'tool', revision: 1, body: { kind: 'tool-call' },
+        turnScope: { kind: 'turn', turnItemId: 'turn-1' } });
+      await hook('codex', 'post-tool-use', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(0));
+      fixture.rows.push(exit());
+      await hook('codex', 'session-end', cx, id);
+      await until(() => expect(sent).toHaveLength(1));
+      expect(d.permissionRouter.pendingCount()).toBe(0);
+    } finally { close(); }
+  });
+
+  it('ignores an already reported Codex exit while waiting for the next turn', async () => {
+    const { fixture, sent, id, close } = await nativeHost();
+    try {
+      fixture.rows.push(turn());
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(0));
+      fixture.rows.push(exit());
+      fixture.working = false;
+      await until(() => expect(sent).toHaveLength(1));
+      const before = fixture.tails;
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(before));
+      await new Promise(r => setTimeout(r, 150));
+      expect(sent).toHaveLength(1);
+      fixture.working = true;
+      fixture.rows.push(turn('next'), exit('next'));
+      await until(() => expect(sent).toHaveLength(2));
+    } finally { close(); }
+  });
+
+  it('waits for the new Codex turn when history still shows the interrupted one', async () => {
+    const { fixture, sent, id, close } = await nativeHost();
+    try {
+      fixture.rows.push(turn());
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(0));
+      await hook('codex', 'interrupt', cx, id);
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(1));
+      fixture.rows.push(turn('next'));
+      await until(() => expect(fixture.tails).toBeGreaterThan(2));
+      fixture.rows.push(exit('next'));
+      await until(() => expect(sent).toHaveLength(1));
+    } finally { close(); }
+  });
+
+  it('does not send a previous turn failure after a new prompt or while muted', async () => {
+    const { fixture, sent, id, close } = await nativeHost();
+    try {
+      fixture.rows.push(turn());
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(0));
+      await hook('codex', 'interrupt', cx, id);
+      fixture.rows.push(turn('next'), exit());
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(1));
+      await new Promise(r => setTimeout(r, 300));
+      expect(sent).toEqual([]);
+      await request({ kind: 'daemon.set', key: 'mute', enabled: true }, { socketPath: join(home, 'daemon.sock') });
+      fixture.rows.push(exit('next'));
+      await hook('codex', 'session-end', cx, id);
+      await new Promise(r => setTimeout(r, 1500));
+      expect(sent).toEqual([]);
+    } finally { close(); }
+  });
+
   // 来自 Orca Codex Ask 模式的命令审批。cancel 没有 reject_once 语义。
   const codexCommand = {
     title: 'Run a command?', detail: "/bin/zsh -lc '/bin/date -u'",
