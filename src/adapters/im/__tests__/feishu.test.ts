@@ -6,6 +6,7 @@ const close = vi.fn();
 const patch = vi.fn();
 
 vi.mock('@larksuiteoapi/node-sdk', () => ({
+  defaultHttpInstance: {},
   Client: class { im = { v1: { message: { create: vi.fn(async () => ({ data: { message_id: 'fmid-1' } })), patch } } }; },
   WSClient: class {
     start = vi.fn(); close = close;

@@ -39,7 +39,8 @@ export function readState(home: string): DaemonState {
   // catch a file corrupted by something outside this module. Degrading to {}
   // costs at most one re-sent explanation card.
   try {
-    return JSON.parse(raw) as DaemonState;
+    const state = JSON.parse(raw);
+    return state && typeof state === 'object' && !Array.isArray(state) ? state : {};
   } catch {
     return {};
   }

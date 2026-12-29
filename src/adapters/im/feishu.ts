@@ -9,7 +9,7 @@
 // Telegram's callback_query. NOTE: the exact card.action.trigger payload paths
 // should be verified against a live Feishu app (no creds available in CI).
 
-import { Client, WSClient, EventDispatcher } from '@larksuiteoapi/node-sdk';
+import { Client, WSClient, EventDispatcher, defaultHttpInstance, type HttpInstance, type HttpRequestOptions } from '@larksuiteoapi/node-sdk';
 import { mkdirSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
@@ -193,7 +193,17 @@ export class FeishuAdapter implements IMAdapter {
 
   async start(): Promise<void> {
     if (this.connected === 'connected') return;
-    this.client = new Client({ appId: this.opts.appId, appSecret: this.opts.appSecret });
+    // SDK 通过 post 获取凭证。只限制鉴权等待时间，不影响文件传输或其他实例。
+    const http: HttpInstance = Object.create(defaultHttpInstance);
+    http.post = <T, R, D>(url: string, data?: D, opts?: HttpRequestOptions<D>) =>
+      defaultHttpInstance.post<T, R, D>(url, data, url.includes('/auth/v3/tenant_access_token/')
+        ? { ...opts, timeout: 10_000 } : opts) as Promise<R>;
+    this.client = new Client({
+      appId: this.opts.appId, appSecret: this.opts.appSecret,
+      httpInstance: http,
+      // SDK 默认错误日志可能包含请求正文。
+      logger: { error: () => console.error('feishu API request failed'), warn() {}, info() {}, debug() {}, trace() {} },
+    });
     this.ws = new WSClient({ appId: this.opts.appId, appSecret: this.opts.appSecret });
     const dispatcher = new EventDispatcher({});
     dispatcher.register({

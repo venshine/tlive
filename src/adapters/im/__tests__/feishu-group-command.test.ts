@@ -5,6 +5,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const capturedHandlers: Record<string, (data: unknown) => Promise<unknown>> = {};
 
 vi.mock('@larksuiteoapi/node-sdk', () => ({
+  defaultHttpInstance: {},
   Client: class { im = { v1: { message: { create: vi.fn(async () => ({ data: { message_id: 'fmid-1' } })), patch: vi.fn() } } }; },
   WSClient: class {
     start = vi.fn(); close = vi.fn();

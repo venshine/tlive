@@ -109,6 +109,8 @@ export interface UpsertPatch {
 export class SessionRegistry {
   private byKey = new Map<string, SessionView>();
 
+  constructor(private readonly isHeld?: (requestId: string) => boolean) {}
+
   /** Merge a patch into the session under `key ?? cwd`; create it if absent. */
   upsert(patch: UpsertPatch): SessionView {
     const key = patch.key ?? patch.cwd;
@@ -137,6 +139,12 @@ export class SessionRegistry {
     if (startedAt !== undefined) next.startedAt = startedAt;
     if (patch.pending === null) {
       // cleared: leave next.pending undefined
+    } else if (prev?.pending && this.isHeld?.(prev.pending.requestId) &&
+               (!patch.pending || !this.isHeld(patch.pending.requestId))) {
+      // 主轮活动、结束或本地提示不能抢占仍有效的审批。部分 Orca 审批在看板上也标记
+      // 为只读，所以通过路由区分真实审批与本地提示。新的真实审批仍可替换旧审批。
+      next.pending = prev.pending;
+      next.status = 'waiting-approval';
     } else if (patch.pending !== undefined) {
       next.pending = patch.pending;
     } else if (prev?.pending !== undefined) {

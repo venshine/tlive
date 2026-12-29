@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, writeFileSync, readFileSync, statSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { bootstrapDaemon, shouldFastNullContinue, clampPermissionTimeout, makeCodexResumeHandler, resolveKey, detectLang, type DaemonHandle } from '../bootstrap';
@@ -137,6 +138,11 @@ describe('dual-channel wiring helpers', () => {
 });
 
 describe('resolveKey — one key per session, not per directory', () => {
+  it.each(['  ', { bad: 'id' }])('isolates malformed identities by directory (%j)', id => {
+    expect(resolveKey(id as string, '/a')).toBe('/a');
+    expect(resolveKey(id as string, '/b', undefined, 'codex')).toBe('hook:codex:cwd:/b');
+  });
+
   it('prefers the wrapped run id (already unique)', () => {
     expect(resolveKey('sess-1', '/w', 'run-uuid')).toBe('run-uuid');
   });
@@ -644,6 +650,129 @@ function interactiveAdapter(
     fire(env) { handler?.(env); },
   };
 }
+
+describe('local questions, approvals and continuation in the same session', () => {
+  const cwd = '/project';
+  let socket: { socketPath: string };
+  let sent: OutgoingMessage[];
+  beforeEach(async () => {
+    sent = [];
+    socket = { socketPath: daemonSocketPath(tmp) };
+    writeFileSync(join(tmp, 'config.json'), JSON.stringify({
+      mode: 'all', web: { enabled: false }, codex: { companion: false },
+      adapters: { feishu: { appId: 'test', chatId: 'oc_demo' } },
+      allowedSenders: [{ channel: 'feishu', userId: 'ou_owner' }],
+      approvals: { continueGraceSec: 0, approvalGraceSec: 0 },
+    }));
+    h = await bootstrapDaemon({ home: tmp, imAdapters: [interactiveAdapter('feishu', sent)],
+      desktopNotifier: { notify: async () => {} } });
+  });
+  const question = (sessionId: string) => request({ kind: 'hook.notify', cwd, sessionId,
+    message: 'Needs input', localWaiting: 'question', level: 'info' }, socket);
+
+  it('does not clear a real question when a malformed wrapper ID points to its session', async () => {
+    await question('s');
+    expect(h.sessions.get('s')?.pending?.local).toBe(true);
+    await request({ kind: 'hook.event', wrappedId: '  ', event: { event: 'prompt', cwd, sessionId: 's', prompt: 'other' } }, socket);
+    expect(h.sessions.get('s')?.pending?.local).toBe(true);
+  });
+
+  it.each(['stop', 'failure'])('clears local input on %s, leaving sibling waits intact', async result => {
+    await question('s');
+    await question('other');
+    expect(h.sessions.get('other')?.pending?.local).toBe(true);
+    await request({ kind: 'hook.notify', cwd, sessionId: 's', level: 'error', message: 'tool failed', droppable: true }, socket);
+    expect(h.sessions.get('s')?.pending?.local).toBe(true);
+    if (result === 'failure') {
+      await request({ kind: 'hook.notify', cwd, sessionId: 's', level: 'error', message: 'session failure',
+        sessionError: { text: 'failure', transient: false } }, socket);
+    } else {
+      const pending = held(request({ kind: 'hook.continue.request', cwd, sessionId: 's', context: 'finished' }, socket));
+      await until(() => expect(h.sessions.get('s')?.continueId).toBeTruthy());
+      h.continueBroker.answer(h.sessions.get('s')!.continueId!, 'continue');
+      await pending;
+    }
+    await waitForSent(sent);
+    expect(h.sessions.get('s')?.pending).toBeFalsy();
+    expect(h.sessions.get('other')?.pending?.local).toBe(true);
+    expect(sent).toHaveLength(1);
+  });
+
+  it.each(['stop', 'failure', 'prompt'])('keeps a sub-agent approval through a local question and main-session %s', async result => {
+    const sessionId = 's';
+    const permission = held(request({ kind: 'hook.permission.request', cwd, sessionId, agentId: 'sub',
+      toolName: 'Bash', input: { command: 'date' } }, socket));
+    await waitForSent(sent);
+    const requestId = h.sessions.get(sessionId)!.pending!.requestId;
+    const expectHeld = () => expect.soft(h.sessions.get(sessionId)).toMatchObject({
+      status: 'waiting-approval', pending: { requestId },
+    });
+    await question(sessionId);
+    expectHeld();
+    if (result === 'failure') {
+      await request({ kind: 'hook.notify', cwd, sessionId, level: 'error', message: 'session failure',
+        sessionError: { text: 'failure', transient: false } }, socket);
+      expect(h.sessions.get(sessionId)?.lastMessage).toBe('session failure');
+    } else if (result === 'prompt') {
+      await request({ kind: 'hook.event', event: { event: 'prompt', cwd, sessionId, prompt: 'next' } }, socket);
+    } else {
+      const pending = held(request({ kind: 'hook.continue.request', cwd, sessionId, context: 'finished' }, socket));
+      await until(() => expect(h.sessions.get(sessionId)?.continueId).toBeTruthy());
+      expectHeld();
+      h.continueBroker.answer(h.sessions.get(sessionId)!.continueId!, 'continue');
+      await expect(pending).resolves.toMatchObject({ reply: 'continue' });
+      expect(h.sessions.get(sessionId)?.continueId).toBeUndefined();
+    }
+    expectHeld();
+    await request({ kind: 'hook.permission.answer', requestId, approved: false }, socket);
+    await expect(permission).resolves.toMatchObject({ decision: 'deny' });
+    expect(h.sessions.get(sessionId)?.pending).toBeUndefined();
+    expect(h.sessions.get(sessionId)?.status).toBe('idle');
+  });
+
+  it.each([true, false])('restores the reply box after the last sub-agent approval (approved=%s)', async approved => {
+    const sessionId = 's';
+    const session = () => h.sessions.get(sessionId);
+    const ask = (agentId: string) => request({ kind: 'hook.permission.request', cwd, sessionId, agentId,
+      toolName: 'Bash', input: { command: 'date' } }, socket);
+    const first = held(ask('a'));
+    await waitForSent(sent);
+    const firstId = session()!.pending!.requestId;
+    const second = held(ask('b'));
+    await waitForSent(sent, 2);
+    const secondId = session()!.pending!.requestId;
+    expect(secondId).not.toBe(firstId);
+    await question(sessionId);
+    const turn = held(request({ kind: 'hook.continue.request', cwd, sessionId, context: 'finished' }, socket));
+    await until(() => expect(session()?.continueId).toBeTruthy());
+    const continueId = session()!.continueId!;
+    await request({ kind: 'hook.permission.answer', requestId: secondId, approved: false }, socket);
+    await expect(second).resolves.toMatchObject({ decision: 'deny' });
+    expect(session()).toMatchObject({ status: 'waiting-approval', pending: { requestId: firstId }, continueId });
+    await request({ kind: 'hook.permission.answer', requestId: firstId, approved }, socket);
+    await expect(first).resolves.toMatchObject({ decision: approved ? 'allow' : 'deny' });
+    expect(session()?.pending).toBeUndefined();
+    expect.soft(session()).toMatchObject({ status: 'waiting-input', continueId });
+    h.continueBroker.answer(continueId, 'next');
+    await expect(turn).resolves.toMatchObject({ reply: 'next' });
+    expect(session()?.continueId).toBeUndefined();
+    expect(session()?.status).toBe('active');
+  });
+
+  it.each(['chat', 'app', 'sender', 'off', 'unreadable'])('does not notify the old Feishu destination after a change to %s', async change => {
+    const path = join(tmp, 'config.json');
+    const cfg = JSON.parse(readFileSync(path, 'utf8'));
+    if (change === 'chat') cfg.adapters.feishu.chatId = 'oc_other';
+    if (change === 'app') cfg.adapters.feishu.appId = 'other';
+    if (change === 'sender') cfg.allowedSenders[0].userId = 'ou_other';
+    if (change === 'off') cfg.mode = 'off';
+    writeFileSync(path, change === 'unreadable' ? '{' : JSON.stringify(cfg));
+    await request({ kind: 'hook.continue.request', cwd, sessionId: 's', vendor: 'codex',
+      context: '', lastMessage: 'completed', fireAndForget: true }, socket);
+    await until(() => expect(h.sessions.get('hook:codex:id:s')?.lastMessage).toBe('completed'));
+    expect(sent).toEqual([]);
+  });
+});
 
 describe('AskUserQuestion remote card (Task 9)', () => {
   it('sends option buttons (not Allow/Deny) and picking one answers deny+message with the selection', async () => {
@@ -3128,13 +3257,20 @@ describe('the desktop channel is observable from the log alone (Task 10)', () =>
 // or a hard-closed terminal run no hooks at all. What it leaves behind is a
 // registry entry: a phantom on the dashboard that IM replies still route to.
 describe('a session killed without SessionEnd stops haunting the dashboard', () => {
-  /** A pid that has certainly exited — spawnSync returns only after the child is
-   *  reaped, so the liveness probe sees a dead process. */
-  const deadPid = (): number => {
-    const { pid } = spawnSync(process.execPath, ['-e', '']);
-    if (!pid) throw new Error('could not produce a dead pid');
-    return pid;
-  };
+  // 先确认进程存活时能看到会话，再让它退出。提前传入死 PID 会与 20 ms 清理定时器竞速。
+  async function whileAlive(announce: (pid: number) => Promise<void>) {
+    const child = spawn(process.execPath, ['-e', 'process.stdin.resume()']);
+    const exited = once(child, 'exit');
+    try {
+      if (!child.pid) throw new Error('could not start test process');
+      await announce(child.pid);
+      const listed = await request({ kind: 'session.list' }, { socketPath: daemonSocketPath(tmp), timeoutMs: 2000 });
+      expect(listed.kind === 'session.list' && listed.sessions.length).toBe(1);
+    } finally {
+      child.stdin.end();
+      await exited;
+    }
+  }
 
   it('reaps the session it left behind', async () => {
     writeFileSync(join(tmp, 'config.json'), JSON.stringify({ web: { enabled: false } }));
@@ -3144,19 +3280,16 @@ describe('a session killed without SessionEnd stops haunting the dashboard', () 
       sweepMs: 20,
     });
     const sock = daemonSocketPath(tmp);
-    const pid = deadPid();
-
-    // The session announces itself, then goes idle.
-    await request(
-      { kind: 'hook.event', event: { event: 'session-start', cwd: '/ghost', sessionId: 's1' }, agentPid: pid },
-      { socketPath: sock, timeoutMs: 2000 },
-    );
-    await request(
-      { kind: 'hook.notify', cwd: '/ghost', sessionId: 's1', level: 'info', message: 'waiting for your input', agentPid: pid },
-      { socketPath: sock, timeoutMs: 2000 },
-    );
-    const listed = await request({ kind: 'session.list' }, { socketPath: sock, timeoutMs: 2000 });
-    expect(listed.kind === 'session.list' && listed.sessions.length).toBe(1);
+    await whileAlive(async agentPid => {
+      await request(
+        { kind: 'hook.event', event: { event: 'session-start', cwd: '/ghost', sessionId: 's1' }, agentPid },
+        { socketPath: sock, timeoutMs: 2000 },
+      );
+      await request(
+        { kind: 'hook.notify', cwd: '/ghost', sessionId: 's1', level: 'info', message: 'waiting for your input', agentPid },
+        { socketPath: sock, timeoutMs: 2000 },
+      );
+    });
 
     // Nothing else will ever be heard from this session.
     await until(async () => {
@@ -3177,10 +3310,12 @@ describe('a session killed without SessionEnd stops haunting the dashboard', () 
     });
     const sock = daemonSocketPath(tmp);
 
-    await request(
-      { kind: 'hook.notify', cwd: '/ghost2', sessionId: 's2', level: 'info', message: 'waiting for your input', agentPid: deadPid() },
-      { socketPath: sock, timeoutMs: 2000 },
-    );
+    await whileAlive(async agentPid => {
+      await request(
+        { kind: 'hook.notify', cwd: '/ghost2', sessionId: 's2', level: 'info', message: 'waiting for your input', agentPid },
+        { socketPath: sock, timeoutMs: 2000 },
+      );
+    });
     await until(async () => {
       const r = await request({ kind: 'session.list' }, { socketPath: sock, timeoutMs: 2000 });
       expect(r.kind === 'session.list' && r.sessions).toEqual([]);

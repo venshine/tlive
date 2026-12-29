@@ -9,6 +9,13 @@ beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'tlive-state-')); });
 afterEach(() => { rmSync(home, { recursive: true, force: true }); });
 
 describe('daemon state', () => {
+  it.each(['null', '[]', 'true', '"text"'])('ignores non-object state (%s)', raw => {
+    writeFileSync(join(home, 'state.json'), raw);
+    expect(readState(home)).toEqual({});
+    markNotifyExplained(home, 'feishu:9');
+    expect(wasNotifyExplained(home, 'feishu:9')).toBe(true);
+  });
+
   it('reads as empty when the file has never been written', () => {
     expect(readState(home)).toEqual({});
     expect(wasNotifyExplained(home, 'telegram:1')).toBe(false);

@@ -189,6 +189,10 @@ export function clampPermissionTimeout(timeoutSec: number | undefined): number {
   return Math.min(timeoutSec ?? 580, 86_400);
 }
 
+function stableId(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim();
+}
+
 /** Hook 流量 → registry key。**每个会话一个 key,不是每个目录一个**:
  *  wrapped 用 `tlive run` 的 uuid;hook-only 用 vendor 的会话 id
  *  (CC 的 session_id / Codex 的 codex:<threadId>)。sessionId 缺失才落回 cwd。
@@ -196,7 +200,9 @@ export function clampPermissionTimeout(timeoutSec: number | undefined): number {
  *  会覆盖前者,前者的续跑卡就此失联(真 bug)。
  *  cwd 仍作为 registry 的字段传入,label = basename(cwd) 因此仍是项目名。 */
 export function resolveKey(sessionId: string, cwd: string, wrappedId?: string, vendor?: HookVendor): string {
-  if (wrappedId) return wrappedId;
+  if (stableId(wrappedId)) return wrappedId;
+  // 异常包装 ID 不能回落到另一个未包装会话的身份。
+  if (!stableId(wrappedId ?? sessionId)) sessionId = '';
   // 宿主间的 ID 不保证唯一。没有会话 ID 时也按来源隔离，避免同目录互相取消。
   if (!vendor || vendor === 'claude') return sessionId || cwd;
   return `hook:${vendor}:${sessionId ? 'id:' + sessionId : 'cwd:' + cwd}`;
@@ -310,7 +316,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     return out;
   };
 
-  const sessions = new SessionRegistry();
+  const sessions = new SessionRegistry((id): boolean => permissionRouter.isPending(id));
   const events = new EventHub();
 
   // IM messageId → registry key, for reply-to routing (bounded; daemon-lifetime only).
@@ -636,8 +642,23 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     msg.onSent?.({ channel: target.channel, messageId: sent.messageId });
   };
 
+  // 适配器使用启动时的聊天目标，发通知前核对当前配置，避免切换后仍发到旧聊天。
+  const feishuSenders = (config: typeof cfg) => JSON.stringify(config.allowedSenders
+    .filter(sender => sender.channel === 'feishu').map(sender => sender.userId).sort());
+  const canNotifyFeishu = () => {
+    try {
+      const active = loadConfig(opts.home);
+      return active.mode !== 'off' && active.adapters.feishu?.appId === cfg.adapters.feishu?.appId &&
+        active.adapters.feishu?.chatId === cfg.adapters.feishu?.chatId && feishuSenders(active) === feishuSenders(cfg);
+    } catch { return false; }
+  };
+
   // 通知互相独立。审批则必须将失败传回路由，由路由判断还有没有作答入口。
   const sendNotice = (target: PermChat, msg: Parameters<typeof sendToChat>[1]): void => {
+    if (target.channel === 'feishu' && !canNotifyFeishu()) {
+      logJson('notify.undelivered', { channel: target.channel, key: msg.cwd, reason: 'config-changed-or-unavailable' });
+      return;
+    }
     void sendToChat(target, msg).catch(() => {
       logJson('notify.undelivered', { channel: target.channel, key: msg.cwd, reason: 'send-failed' });
     });
@@ -931,13 +952,16 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       askFlow.end(requestId); askOwner.delete(requestId); // no leak — covers defer/timeout/local-answer paths that skip asksubmit:/askskip: entirely
       const isAsk = askRequestIds.delete(requestId); // true only for an AskUserQuestion card (Minor 4)
       pendingViews.delete(requestId);
-      if (sessions.get(key)?.pending?.requestId === requestId) {
+      const session = sessions.get(key);
+      if (session?.pending?.requestId === requestId) {
         // 只恢复路由仍持有的请求。整轮取消时，其他卡片可能也已结算，回调尚未运行。
         let pending: SessionView['pending'] | null = null;
         for (const [id, view] of pendingViews) {
           if (view.key === key && permissionRouter.isPending(id)) pending = view.pending;
         }
-        const status = pending ? 'waiting-approval' : decision === 'allow' ? 'active' : 'idle';
+        // 最后一条审批结算后，主轮尚在等待续写时应重新显示回复框。
+        const status = pending ? 'waiting-approval' : session.continueId ? 'waiting-input'
+          : decision === 'allow' ? 'active' : 'idle';
         events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd, status, pending }) });
       }
       // Rewrite the IM cards to their outcome (buttons removed) — no zombie cards.
@@ -1567,6 +1591,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         case 'hook.continue.request': {
           const key = resolveKey(req.sessionId, req.cwd, req.wrappedId, req.vendor);
           if (req.vendor === 'codex') exits?.complete(key);
+          clearLocalPrompt(key, req.sessionId, req.cwd);
           // Codex 的异步提问跨越 Stop，原生卡由宿主状态统一收尾。
           const keepOrca = req.vendor === 'codex' && !!req.fireAndForget &&
             watchOrca(key, req.cwd, req.sessionId, req.vendor, req.orcaSessionId);
@@ -1740,7 +1765,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
               deliver({ key, label: sessionLabel(key), kind: wordsAsApproval ? 'localPrompt' : 'localAnswer', detail: req.message });
               // Dashboard: read-only waiting-approval card (pending.local) —
               // visible from anywhere, answerable only at the terminal.
-              if (aboutThisSession) events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd: req.cwd, status: 'waiting-approval', pending: { requestId: `local:${key}`, title: wordsAsApproval ? 'Permission needed' : 'Needs your answer', answerKind: wordsAsApproval ? 'approve' : 'answer', body: maskSecrets(req.message), local: true, seenAt: Date.now() } }) });
+              if (aboutThisSession && !permissionRouter.hasPendingFor({ key })) events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd: req.cwd, status: 'waiting-approval', pending: { requestId: `local:${key}`, title: wordsAsApproval ? 'Permission needed' : 'Needs your answer', answerKind: wordsAsApproval ? 'approve' : 'answer', body: maskSecrets(req.message), local: true, seenAt: Date.now() } }) });
               // No IM text for this dialog, ever. It can only be answered at
               // the terminal, and a phone cannot reach a terminal — the message
               // was pure anxiety with no exit. Every channel this daemon
@@ -1831,7 +1856,10 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           // reason neither has ever flooded anyone: a session that came back on
           // its own needed nobody told. Pushed without it, this line produced
           // eight identical `server_error` messages in forty-six minutes.
-          if (req.sessionError) reportDeath(key, req.sessionError.text, req.message);
+          if (req.sessionError) {
+            clearLocalPrompt(key, req.sessionId, req.cwd);
+            reportDeath(key, req.sessionError.text, req.message);
+          }
           // Claude Code's own 60-second "waiting for your input" notification
           // reaches NO desktop notification: "your turn" is delivered from the
           // Stop hook instead, which is the same event the IM continue card
