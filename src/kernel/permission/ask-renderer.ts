@@ -13,6 +13,8 @@
 // 自己问过。答案回传因此改为**摊开原始 input**(见 buildAskUpdatedInput):
 // 不重建 = 结构上不可能漏。
 
+import { hasMarkdownFence } from '../markdown-fences.js';
+
 export interface AskOption { label: string; description?: string }
 export interface AskQuestion { question: string; header?: string; options: AskOption[]; multiSelect: boolean }
 export interface AskBatch { questions: AskQuestion[] }
@@ -54,6 +56,14 @@ export function parseAskBatch(input: unknown): AskBatch | null {
   return { questions };
 }
 
+/** 代码块需要独占行，编号和粗体由各渲染器决定。 */
+export function askOptionParts(option: AskOption) {
+  const block = hasMarkdownFence(option.label);
+  const { description } = option;
+  const suffix = description ? (block || hasMarkdownFence(description) ? '\n' : ' — ') + description : '';
+  return { block, suffix };
+}
+
 /** 当前这一问的卡标题 + 正文。多问题批次把进度写进 title(`Question 2/3`)——
  *  IM 和 web 都渲染 title,不必碰 im-adapter 的冻结面加字段。 */
 export function renderAskBody(batch: AskBatch, cursor: number): { title: string; body: string } {
@@ -63,7 +73,11 @@ export function renderAskBody(batch: AskBatch, cursor: number): { title: string;
   // The option buttons already carry the labels, so the in-body list is pure
   // duplication UNLESS an option has a description worth showing.
   const hasDesc = q.options.some((o) => o.description);
-  const lines = q.options.map((o, i) => `**${i + 1}.** ${o.label}${o.description ? ` — ${o.description}` : ''}`);
+  const lines = q.options.map((o, i) => {
+    const { block, suffix } = askOptionParts(o);
+    const label = `**${i + 1}.**` + (block ? '\n' : ' ') + o.label;
+    return label + suffix;
+  });
   return {
     title: total > 1 ? `Question ${cursor + 1}/${total}` : 'Question',
     body: hasDesc ? `${header}${q.question}\n\n${lines.join('\n')}` : `${header}${q.question}`,
@@ -100,6 +114,9 @@ export function askButtons(
   ];
 }
 
+// 协议只保留逗号拼接的答案。按本次 answers 对象记录展示所需的边界，不随协议序列化。
+const fencedPicks = new WeakMap<object, Map<string, string[]>>();
+
 /** ANSWER an AskUserQuestion the documented + native way: behavior:"allow" with
  *  updatedInput. Mined from the installed 2.1.216 binary — CC's own submit path
  *  (`oei`) returns `{behavior:"allow", updatedInput:{...input, answers}}`, then
@@ -116,10 +133,15 @@ export function buildAskUpdatedInput(
   answers: ReadonlyMap<number, string[]>,
 ): unknown {
   const map: Record<string, string> = {};
+  const blocks = new Map<string, string[]>();
   batch.questions.forEach((q, i) => {
     const picked = answers.get(i);
-    if (picked?.length) map[q.question] = picked.join(', ');
+    if (!picked?.length) return;
+    map[q.question] = picked.join(', ');
+    if (q.multiSelect && picked.length > 1 && picked.some(hasMarkdownFence)) blocks.set(q.question, picked.slice());
+    else blocks.delete(q.question); // 同名问题覆盖答案时也替换展示边界。
   });
+  if (blocks.size) fencedPicks.set(map, blocks);
   return { ...(originalInput as Record<string, unknown>), answers: map };
 }
 
@@ -129,6 +151,12 @@ export function buildAskUpdatedInput(
 export function extractAskAnswer(updatedInput: unknown): string | null {
   const answers = (updatedInput as { answers?: Record<string, unknown> } | null)?.answers;
   if (!answers || typeof answers !== 'object') return null;
-  const vals = Object.values(answers).filter((v): v is string => typeof v === 'string' && v.trim() !== '');
-  return vals.length ? vals.join('; ') : null;
+  const blocks = fencedPicks.get(answers);
+  const vals: string[] = [];
+  for (const [question, value] of Object.entries(answers)) {
+    if (typeof value !== 'string' || !value.trim()) continue;
+    const picks = blocks?.get(question);
+    vals.push(picks && picks.join(', ') === value ? picks.join('\n\n') : value);
+  }
+  return vals.length ? vals.join(vals.some(hasMarkdownFence) ? '\n\n' : '; ') : null;
 }

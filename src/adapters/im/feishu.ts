@@ -16,6 +16,8 @@ import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import type { IMAdapter, IncomingEnvelope, OutgoingMessage } from '../../kernel/contracts/im-adapter.js';
 import { mdToFeishuElements } from './feishu-card.js';
+import { hasMarkdownFence } from '../../kernel/markdown-fences.js';
+import { askOptionParts } from '../../kernel/permission/ask-renderer.js';
 
 export interface FeishuAdapterOpts {
   appId: string;
@@ -157,10 +159,12 @@ export function buildCard(out: CardMessage): object {
  *  numbered for single so the "1. label" buttons have an anchor. */
 function askElements(ask: NonNullable<CardMessage extends { kind: 'card' } ? CardMessage['ask'] : never>): object[] {
   const els: object[] = [];
-  els.push(...mdToFeishuElements(`**${ask.question}**`));
+  els.push(...mdToFeishuElements(hasMarkdownFence(ask.question) ? ask.question : `**${ask.question}**`));
   const lines = ask.options.map((o, i) => {
-    const label = ask.multiSelect ? `**${o.label}**` : `**${i + 1}. ${o.label}**`;
-    return o.description ? `${label} — ${o.description}` : label;
+    const { block, suffix } = askOptionParts(o);
+    const number = ask.multiSelect ? '' : `${i + 1}. `;
+    const label = block ? (ask.multiSelect ? o.label : `**${i + 1}.**\n${o.label}`) : `**${number}${o.label}**`;
+    return label + suffix;
   });
   els.push(...mdToFeishuElements(lines.join('\n')));
   return els;

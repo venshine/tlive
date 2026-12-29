@@ -8,6 +8,7 @@ import { PermissionRouter, type PermChat } from './permission-router.js';
 import { decide as policyDecide, type PolicyState } from '../permission/policy-engine.js';
 import { maskSecrets, renderApprovalCard, summarizeToolCall } from '../permission/approval-renderer.js';
 import { parseAskBatch, renderAskBody, askActionId, askButtons, extractAskAnswer, type AskBatch } from '../permission/ask-renderer.js';
+import { hasMarkdownFence } from '../markdown-fences.js';
 import { AskFlow } from './ask-flow.js';
 import type { AskContext } from './permission-router.js';
 import { orcaApprovals } from '../orca/approvals.js';
@@ -787,7 +788,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       : decision === 'deny' && message ? 'Denied with guidance'
       : (OUTCOME[decision] ?? decision));
     const settledBody = askAnswer
-      ? `${body}\n\n> Answered: ${askAnswer}`
+      ? `${body}\n\n> Answered:${hasMarkdownFence(askAnswer) ? '\n' : ' '}${askAnswer}`
       : decision === 'deny' && message
       ? `${body}\n\n> ${message.split('\n').join('\n> ')}`
       : body;

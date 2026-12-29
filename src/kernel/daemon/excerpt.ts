@@ -9,6 +9,8 @@
 //  2. 折叠态只露前 3 行,但展开态必须仍然可读 —— 所以段落换行、粗斜体、
 //     行内代码全部保留,绝不压缩 \s+(压了就是一整坨无段落文本)。
 
+import { markdownFences } from '../markdown-fences.js';
+
 /** 代码块保留的行数上限;超出截断并标注。 */
 const FENCE_KEEP_LINES = 5;
 /** excerptForCard 的默认预算,同时也是下面两个常量的基准刻度。 */
@@ -45,12 +47,16 @@ function breakAtEnd(s: string, max: number): string {
 export function excerptForCard(md: string, budget = DEFAULT_BUDGET): string {
   // 代码块 → 逐行 inline code。整块丢弃会让引导语("Looks like:")变成
   // 没有下文的孤儿句(原型实测踩过)。
-  let s = md.replace(/```[^\n]*\n([\s\S]*?)```/g, (_m, code: string) => {
+  let s = '', last = 0;
+  for (const { start, end, code } of markdownFences(md)) {
+    s += md.slice(last, start);
+    last = end;
     const lines = code.replace(/\n$/, '').split('\n').filter((l) => l.trim());
-    if (!lines.length) return '';
+    if (!lines.length) continue;
     const keep = lines.slice(0, FENCE_KEEP_LINES).map((l) => '`' + l.replace(/`/g, "'") + '`').join('\n');
-    return lines.length <= FENCE_KEEP_LINES ? keep : `${keep}\n*[+${lines.length - FENCE_KEEP_LINES} more lines]*`;
-  });
+    s += lines.length <= FENCE_KEEP_LINES ? keep : `${keep}\n*[+${lines.length - FENCE_KEEP_LINES} more lines]*`;
+  }
+  s += md.slice(last);
   // 表格 → 紧凑行(窄屏上管道符会折成一坨)。分隔行连同换行一起删,否则留下空行。
   s = s.replace(/^[ \t]*\|[ \t|:-]+\|[ \t]*\n?/gm, '');
   s = s.replace(/^[ \t]*\|(.+)\|[ \t]*$/gm, (_m, row: string) =>

@@ -13,6 +13,7 @@ import { SessionRegistry } from '../../web/session-registry';
 import { until } from '../../__tests__/wait.js';
 import { writeMode } from '../../config/mode.js';
 import { mdToTelegramHtml } from '../../../adapters/im/telegram-html.js';
+import { buildCard } from '../../../adapters/im/feishu.js';
 
 // #45 — robustness helpers for this file's "held request" pattern
 // (const pending = request(...); …asserts…; await pending). On a slow/jittery
@@ -879,6 +880,53 @@ describe('AskUserQuestion remote card (Task 9)', () => {
     }, { timeout: 3000, interval: 20 });
     const editedTitle = (edits.at(-1)!.msg as { title?: string }).title ?? '';
     expect(editedTitle).not.toContain('Denied');
+  });
+
+  it.each(['plain', 'fenced', 'batch', 'multi'])('preserves the selected answer in the settled Feishu card (%s)', async mode => {
+    writeFileSync(join(tmp, 'config.json'), JSON.stringify({
+      web: { enabled: false }, approvals: { approvalGraceSec: 0 }, codex: { companion: false },
+      adapters: { feishu: { appId: 'test', chatId: 'oc_demo' } },
+      allowedSenders: [{ channel: 'feishu', userId: 'ou_owner' }],
+    }));
+    const sent: OutgoingMessage[] = [];
+    const edits: Array<{ messageId: string; msg: OutgoingMessage }> = [];
+    const adapter = interactiveAdapter('feishu', sent, edits);
+    h = await bootstrapDaemon({ home: tmp, imAdapters: [adapter], desktopNotifier: { notify: async () => {} } });
+    const block = '```md\n![sample](/code)\n```';
+    const options = [{ label: block, description: 'Preview' }, { label: 'East' }];
+    const questions = [{ question: 'Pick', options, multiSelect: mode === 'multi' }];
+    if (mode === 'batch') questions.push({ question: 'Again', options, multiSelect: false });
+    const pending = held(request({
+      kind: 'hook.permission.request', cwd: '/w', sessionId: 's1', toolName: 'AskUserQuestion',
+      input: { questions }, timeoutSec: 60,
+    }, { socketPath: daemonSocketPath(tmp), timeoutMs: 10_000 }));
+    const pick = (card: OutgoingMessage, index: number | 'submit') => {
+      if (card.kind !== 'card') throw new Error('expected question card');
+      const prefix = mode === 'multi' ? 'asktoggle:' : 'ask:';
+      const button = index === 'submit' ? card.inputAction! : card.buttons!.find(b => b.id.startsWith(prefix) && b.id.endsWith(':' + index))!;
+      adapter.fire({ channel: 'feishu', chatId: 'oc_demo', userId: 'ou_owner', messageId: 'm1', text: button.id, ts: 0 });
+    };
+    await waitForSent(sent);
+    pick(sent[0], mode === 'plain' ? 1 : 0);
+    if (mode === 'batch' || mode === 'multi') {
+      await waitForSent(edits);
+      pick(edits[0].msg, 1);
+    }
+    if (mode === 'multi') {
+      await waitForSent(edits, 2);
+      pick(edits[1].msg, 'submit');
+    }
+    const answers = mode === 'batch' ? { Pick: block, Again: 'East' }
+      : { Pick: mode === 'plain' ? 'East' : mode === 'multi' ? block + ', East' : block };
+    expect(await pending).toMatchObject({ decision: 'allow', updatedInput: { answers } });
+    await waitForSent(edits, mode === 'multi' ? 3 : questions.length);
+    const settled = edits.at(-1)!.msg;
+    if (settled.kind !== 'card') throw new Error('expected settled card');
+    expect(settled.title).toContain('Answered');
+    const card = buildCard(settled) as { body: { elements: { content: string }[] } };
+    expect(card.body.elements.filter(e => e.content === block)).toHaveLength(mode === 'plain' ? 1 : 2);
+    expect(settled.body).toContain(mode === 'plain' ? '> Answered: East' : '> Answered:\n' + block);
+    if (mode === 'batch' || mode === 'multi') expect(settled.body).toContain(block + '\n\nEast');
   });
 
   it('fires ONE desktop notification when the approval card goes out (the at-the-computer pointer)', async () => {

@@ -19,6 +19,23 @@ describe('excerptForCard', () => {
     expect(excerptForCard('Looks like:\n\n```\nnpm test\n```')).toBe('Looks like:\n\n`npm test`');
   });
 
+  it.each(['```', '````'])('preserves paired inline runs around %s fences', ticks => {
+    const code = ticks + 'literal' + ticks;
+    const start = code + '\n![shot](/shot)\n' + code + '\n1. ';
+    expect(excerptForCard(start + ticks + 'md\nsample\n' + ticks)).toBe(start + '`sample`');
+  });
+
+  it('never opens a fence in prose or closes on example lines', () => {
+    const intro = 'Use ``` for a block.\n![body](/body)\n';
+    const block = '```md\n```example```\n```example\n![literal](/code)\n```';
+    expect(excerptForCard(intro + block)).toBe(intro + "`'''example'''`\n`'''example`\n`![literal](/code)`");
+  });
+
+  it.each(['  ', '> ', '>! '])('recognizes %s prefixed fences on CRLF input', prefix => {
+    const text = prefix + '````md\r\n![literal](/code)\r\n' + prefix + '````\r\nend';
+    expect(excerptForCard(text).replace(/\r/g, '')).toBe((prefix + '`![literal](/code)`\nend').trim());
+  });
+
   it('truncates long fenced code with a marker', () => {
     const code = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].join('\n');
     const out = excerptForCard('X:\n\n```\n' + code + '\n```');

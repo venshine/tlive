@@ -150,6 +150,27 @@ describe('buildAskUpdatedInput (allow + updatedInput, the documented/native answ
 });
 
 describe('extractAskAnswer (settled card readback)', () => {
+  it('preserves local fenced choices without guessing how a serialized answer was joined', () => {
+    const block = '```md\n![sample](/code)\n```';
+    const picks = [block, 'custom, text'];
+    const ui = buildAskUpdatedInput(THREE, parseAskBatch(THREE)!, new Map([
+      [0, ['A']], [1, picks], [2, ['Q']],
+    ])) as { answers: Record<string, string> };
+    const joined = block + ', custom, text';
+    expect(ui.answers).toEqual({ 'First?': 'A', 'Second?': joined, 'Third?': 'Q' });
+    expect(extractAskAnswer(JSON.parse(JSON.stringify(ui)))).toBe('A; ' + joined + '; Q');
+    picks[1] = 'changed';
+    expect(extractAskAnswer(ui)).toBe('A\n\n' + block + '\n\ncustom, text\n\nQ');
+    expect(extractAskAnswer({ answers: ui.answers })).toBe('A\n\n' + block + '\n\ncustom, text\n\nQ');
+    ui.answers['Second?'] = 'X, Y';
+    expect(extractAskAnswer(ui)).toBe('A; X, Y; Q');
+  });
+
+  it('keeps ordinary multi-select answers inline', () => {
+    const ui = buildAskUpdatedInput(THREE, parseAskBatch(THREE)!, new Map([[1, ['X', 'Y']]]));
+    expect(extractAskAnswer(ui)).toBe('X, Y');
+  });
+
   it('reads every answer back out of updatedInput.answers', () => {
     const batch = parseAskBatch(THREE)!;
     const ui = buildAskUpdatedInput(THREE, batch, new Map([[0, ['A']], [1, ['X']], [2, ['Q']]]));

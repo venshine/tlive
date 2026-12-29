@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { buildCard } from '../feishu.js';
 import { mdToFeishuElements } from '../feishu-card.js';
+import { buildContinueCardBody, buildNotifyOnlyCardBody } from '../../../kernel/daemon/bootstrap.js';
+import { parseAskBatch, renderAskBody } from '../../../kernel/permission/ask-renderer.js';
 
 type Md = { tag: 'markdown'; content: string };
 type Card2 = {
@@ -11,6 +13,190 @@ type Card2 = {
 };
 
 describe('mdToFeishuElements (card JSON 2.0 — markdown is near-passthrough)', () => {
+  it('uses captions for non-Feishu images before clipping the panel title', () => {
+    const md = '>! ![Preview](/demo/' + 'a'.repeat(100) + '.png)\n>! ![截图 <at>](/demo/shot (2).png) ![](file:///demo/b.jpg)\n>! [Report](https://example.org)';
+    const [panel] = mdToFeishuElements(md) as Array<{ header: { title: Md }; elements: Md[] }>;
+    expect(panel.header.title.content).toBe('🖼️ Preview');
+    expect(panel.elements[0].content).toBe('🖼️ 截图 &#60;at&#62; 🖼️\n[Report](https://example.org)');
+  });
+
+  it('keeps native image keys, ordinary links and literal Markdown in code', () => {
+    const literal = '![sample](/demo/a.png)';
+    const kept = '![native](img_v3_demo-key) [File](/demo/a.png) `' + literal + '`';
+    const els = mdToFeishuElements(kept + '\n\n```md\n' + literal + '\n```') as Md[];
+    expect(els.map(e => e.content)).toEqual([kept, '```md\n' + literal + '\n```']);
+  });
+
+  it('renders standalone and quoted image references without sending their destinations', () => {
+    const els = mdToFeishuElements('![Demo](./shot.png)\n> ![Example](https://example.org/a.png)') as Md[];
+    expect(els.map(e => e.content)).toEqual(['🖼️ Demo', '> 🖼️ Example']);
+  });
+
+  it.each([
+    ['![shot](/demo/a(b(c)).png)', '🖼️ shot'],
+    ['![结果 [v2]](/demo/shot.png)', '🖼️ 结果 [v2]'],
+    ['![a\\]b](/demo/a\\).png) end', '🖼️ a\\]b end'],
+    ['!||[image]||(/demo/a.png)', '🖼️ image'],
+    ['!\0[image](/demo/a.png)', '🖼️ image'],
+    ['[![shot](/demo/a.png)](https://example.org)', '[🖼️ shot](https://example.org)'],
+    ['![outer ![inner](/inner)](/outer)', '🖼️ outer 🖼️ inner'],
+    ['![one ![two](/x "a[b")](/outer) after', '🖼️ one 🖼️ two after'],
+    ['![x `foo`](/a)``<at>``', '🖼️ x `foo` ``<at>``'],
+    ['![test![doc]](/demo/a.png)(https://example.org)', '🖼️ test![doc] (https://example.org)'],
+    ['![test [doc]](/demo/a.png)(ok)', '🖼️ test [doc](ok)'],
+    ['![x](/a "size (") tail', '🖼️ x tail'],
+    ["![x](/a 'size )') tail", '🖼️ x tail'],
+    ['![x](/a?token=*** "title") tail', '🖼️ x tail'],
+    ['![x](/a?token=*** ) tail', '🖼️ x tail'],
+    ['![x](/a?token=*** [docs](/link) end', '🖼️ x [docs](/link) end'],
+    ['![Done!](/demo/a.png)[Docs](https://example.org)', '🖼️ Done! [Docs](https://example.org)'],
+    ['\\![ref](https://example.org/guide)', '\\![ref](https://example.org/guide)'],
+    ['\\\\![ref](/demo/a.png)', '\\\\🖼️ ref'],
+    ['![source](https://example.org/file.png?token=*** next (ok)', '🖼️ source next (ok)'],
+    ['![source](https://example.org/file.png?token=***&n=2) next', '🖼️ source next'],
+  ])('handles image boundaries in %s', (input, expected) => {
+    expect((mdToFeishuElements(input)[0] as Md).content).toBe(expected);
+  });
+
+  it('distinguishes unspaced quoted images from excerpt links', () => {
+    const [quote, link, panel] = mdToFeishuElements('>![x](/img)\n\n>! [x](/img)\n\n>! Title\n>! >![x](/img)');
+    expect(quote.content).toBe('> 🖼️ x');
+    expect(link.content).toBe('[x](/img)');
+    expect(panel.elements).toEqual([{ tag: 'markdown', content: '> 🖼️ x' }]);
+  });
+
+  it('protects only matching backtick runs, including literal tags and images', () => {
+    const image = '![shot](/demo/a.png)';
+    const code = '``literal ` ' + image + ' <at> ||ok||``';
+    const input = ['``first`` ' + image + ' ``next``', code, '```abc``` ' + image, '`` ' + image + ' <at>'];
+    expect((mdToFeishuElements(input.join('\n'))[0] as Md).content).toBe(
+      ['``first`` 🖼️ shot ``next``', code, '```abc``` 🖼️ shot', '`` 🖼️ shot &#60;at&#62;'].join('\n'));
+  });
+
+  it('separates adjacent triple-backtick spans from block fences', () => {
+    const code = '```![literal](/code)```';
+    const fence = '```md\n![literal](/code)\n```';
+    const els = mdToFeishuElements(code + '\n![shot](/shot)\n' + code + '\n' + fence) as Md[];
+    expect(els.map(e => e.content)).toEqual([code + '\n🖼️ shot\n' + code, fence]);
+    for (const build of [buildContinueCardBody, buildNotifyOnlyCardBody]) {
+      const body = build(code + '\n![shot](/shot)\n' + code + '\n' + fence);
+      const rendered = JSON.stringify(mdToFeishuElements(body));
+      expect(rendered).toContain('🖼️ shot');
+      expect(rendered).toContain(code);
+      expect(rendered).toContain('`![literal](/code)`');
+    }
+  });
+
+  it.each(['```', '````'])('keeps %s fences inside decorated ask questions and options', ticks => {
+    const block = ticks + 'md\n![sample](/code)\n' + ticks;
+    const card = buildCard({ kind: 'card', body: '', ask: {
+      question: block, options: [{ label: block }, { label: 'Next', description: block }], multiSelect: false,
+    } }) as Card2;
+    const text = card.body.elements.map(e => e.content);
+    expect(text.filter(s => s === block)).toHaveLength(3);
+    expect(text).toEqual([block, '**1.**', block, '**2. Next**', block]);
+  });
+
+  it('keeps prose and fence examples separate through card excerpts', () => {
+    const input = 'Use ``` for a block.\n![body](/body)\n```md\n![example](/code)\n```';
+    for (const md of [input, buildContinueCardBody(input), buildNotifyOnlyCardBody(input)]) {
+      const rendered = JSON.stringify(mdToFeishuElements(md));
+      expect(rendered).toContain('🖼️ body');
+      expect(rendered).toContain('![example](/code)');
+    }
+  });
+
+  it.each(['```example```', '```example'])('ignores %s as a fence closer', inner => {
+    const block = '```md\n' + inner + '\n![literal](/code)\n```';
+    expect((mdToFeishuElements(block)[0] as Md).content).toBe(block);
+  });
+
+  it('does not open a fence inside an image title', () => {
+    const block = '```md\n![sample](/code)\n```';
+    const els = mdToFeishuElements('![shot](/a "```")\n' + block) as Md[];
+    expect(els.map(e => e.content)).toEqual(['🖼️ shot', block]);
+  });
+
+  it.each([true, false])('keeps code labels and both fenced fields with multiSelect=%s', multiSelect => {
+    const block = '```md\n![sample](/code)\n```';
+    const card = buildCard({ kind: 'card', body: '', ask: {
+      question: 'Choose', options: [
+        { label: '```inline```', description: block }, { label: 'Second' },
+        { label: block, description: 'plain' }, { label: block, description: block },
+      ], multiSelect,
+    } }) as Card2;
+    const text = card.body.elements.map(e => e.content);
+    expect(text.filter(s => s === block)).toHaveLength(4);
+    expect(text).toContain(multiSelect ? '**```inline```**' : '**1. ```inline```**');
+    expect(text.join('\n')).toContain(multiSelect ? '**Second**' : '**2. Second**');
+    expect(text.join('\n')).toContain('plain');
+    expect(text).not.toContain('**');
+  });
+
+  it('closes fenced examples after a multiline question or option heading', () => {
+    const block = '```md\n![sample](/code)\n```';
+    const card = buildCard({ kind: 'card', body: '', ask: {
+      question: 'Question\n' + block, options: [
+        { label: 'Choice\n' + block, description: 'More' }, { label: 'Last\n' + block },
+      ], multiSelect: false,
+    } }) as Card2;
+    const text = card.body.elements.map(e => e.content);
+    expect(text.filter(s => s === block)).toHaveLength(3);
+    expect(text.join('\n')).toContain('**1.**\nChoice');
+    expect(text.join('\n')).toContain('More\n**2.**\nLast');
+  });
+
+  it.each(['\n', '\r\n'])('renders raw fields before composing active and settled options (%j)', eol => {
+    const block = ['```md', '![sample](/code)', '```'].join(eol);
+    const ask = { question: 'Choose', options: [
+      { label: 'Title\nMore', description: block }, { label: block + '  ', description: 'Plain' },
+      { label: 'One', description: block }, { label: 'Two', description: 'Keep' },
+    ], multiSelect: false };
+    const body = renderAskBody(parseAskBatch({ questions: [ask] })!, 0).body;
+    expect(body).toContain('**4.** Two — Keep');
+    for (const card of [buildCard({ kind: 'card', body, ask }), buildCard({ kind: 'card', body })] as Card2[]) {
+      const text = card.body.elements.map(e => String(e.content).replace(/\r/g, ''));
+      expect(text.filter(s => s === block.replace(/\r/g, ''))).toHaveLength(3);
+      expect(text.join('\n')).toContain('Title\nMore');
+      expect(text.join('\n')).toContain('Plain');
+      expect(text).not.toContain('**');
+    }
+  });
+
+  it.each(['-', '+', '*', '1.', '1)'])('protects %s list fences without swallowing the next block', marker => {
+    const input = marker + ' ```md\n   ![sample](/code)\n   ```\n\n![body](/body)\n```md\n![other](/other)\n```';
+    for (const md of [input, buildContinueCardBody(input), buildNotifyOnlyCardBody(input)]) {
+      const rendered = JSON.stringify(mdToFeishuElements(md));
+      expect(rendered).toContain('![sample](/code)');
+      expect(rendered).toContain('🖼️ body');
+      expect(rendered).toContain('![other](/other)');
+    }
+  });
+
+  it('retains the text fallback for a non-string description from raw input', () => {
+    const batch = parseAskBatch({ questions: [{ question: 'Test', options: [
+      { label: 'A', description: 123 }, { label: 'B' },
+    ] }] })!;
+    const { body } = renderAskBody(batch, 0);
+    expect(body).toContain('**1.** A — 123');
+    const card = buildCard({ kind: 'card', body, ask: batch.questions[0] }) as Card2;
+    expect(card.body.elements[1].content).toBe('**1. A** — 123\n**2. B**');
+  });
+
+  it('retains clipped code in the expanded panel with its delimiters', () => {
+    const line = '``<at> ![literal](/code) ' + 'x'.repeat(80) + '``';
+    const [panel] = mdToFeishuElements('>! ' + line + '\n>! body') as Array<{ elements: Md[] }>;
+    expect(panel.elements[0].content).toContain(line);
+  });
+
+  it('clips previews on Unicode boundaries without exposing partial code tags', () => {
+    const title = (line: string) => (mdToFeishuElements('>! ' + line + '\n>! body')[0] as { header: { title: Md } }).header.title.content;
+    for (const suffix of ['![shot](/demo/a.png)', '👩‍💻', 'e\u0301']) {
+      expect(title('a'.repeat(79) + suffix)).toBe('a'.repeat(79) + '…');
+    }
+    expect(title('a'.repeat(70) + '``<at> ' + 'x'.repeat(80) + '``')).not.toContain('<at>');
+  });
+
   it('keeps a fenced code block verbatim in its own markdown element', () => {
     const els = mdToFeishuElements('\n\n```bash\nrm -rf /tmp/x\n```') as Md[];
     const fence = els.find((e) => e.content.startsWith('```bash'));
